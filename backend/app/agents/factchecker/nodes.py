@@ -22,7 +22,7 @@ from app.agents.factchecker.schemas import (
 )
 from app.config import get_settings
 from app.guardrails.sanitize import UNTRUSTED_CONTENT_NOTICE, wrap_untrusted
-from app.llm.registry import get_model_for_role
+from app.llm.registry import structured_model
 from app.prompts import get_prompt
 from app.tools.web_search import web_search
 
@@ -120,7 +120,7 @@ async def assess_node(state: FactCheckerAgentState) -> dict[str, Any]:
     context_text = _format_verification_context(verification_context)
 
     try:
-        model = get_model_for_role("factchecker").with_structured_output(VerifiedFindingList)
+        model = structured_model("factchecker", VerifiedFindingList)
 
         result: VerifiedFindingList = await ainvoke_with_retry(
             model,

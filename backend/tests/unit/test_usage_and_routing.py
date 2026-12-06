@@ -258,3 +258,87 @@ def test_fingerprint_changes_with_pinned_versions(monkeypatch: pytest.MonkeyPatc
 def test_missing_prompt_raises() -> None:
     with pytest.raises(KeyError):
         get_prompt("nope/missing")
+
+
+# ---- structured output across providers ------------------------------------
+
+
+class _FakeStructured:
+    """Stands in for model.with_structured_output(schema) for one method."""
+
+    def __init__(self, fail_with: Exception | None = None) -> None:
+        self.fail_with = fail_with
+        self.calls = 0
+
+    async def ainvoke(self, messages):  # noqa: ANN001, ANN201
+        self.calls += 1
+        if self.fail_with is not None:
+            raise self.fail_with
+        return {"ok": True}
+
+
+class _FakeModel:
+    def __init__(self, per_method: dict[str | None, _FakeStructured]) -> None:
+        self.per_method = per_method
+        self.bindings: list[str | None] = []
+
+    def with_structured_output(self, schema, method=None):  # noqa: ANN001, ANN201
+        self.bindings.append(method)
+        return self.per_method[method]
+
+
+class _Schema:
+    pass
+
+
+def test_groq_tries_json_schema_before_function_calling() -> None:
+    from app.llm.registry import structured_methods_for
+
+    assert structured_methods_for("groq")[0] == "json_schema"
+    assert "function_calling" in structured_methods_for("groq")
+    # Other providers keep LangChain's default.
+    assert structured_methods_for("anthropic") == (None,)
+    assert structured_methods_for("openai") == (None,)
+
+
+def test_runner_falls_back_and_remembers_the_working_method() -> None:
+    from app.llm.registry import StructuredRunner
+
+    tool_error = Exception(
+        "Error code: 400 - tool call validation failed: attempted to call tool 'planner' "
+        "which was not in request.tools"
+    )
+    model = _FakeModel({"json_schema": _FakeStructured(tool_error), "function_calling": _FakeStructured()})
+    runner = StructuredRunner(model, _Schema, ("json_schema", "function_calling"))
+
+    assert asyncio.run(runner.ainvoke(["m"])) == {"ok": True}
+    assert model.bindings == ["json_schema", "function_calling"]
+
+    # Second call goes straight to the method that worked.
+    assert asyncio.run(runner.ainvoke(["m"])) == {"ok": True}
+    assert model.per_method["json_schema"].calls == 1, "failed method is not retried"
+    assert model.per_method["function_calling"].calls == 2
+
+
+def test_rate_limit_is_reraised_not_treated_as_a_schema_problem() -> None:
+    from app.llm.registry import StructuredRunner
+
+    rate_limited = Exception("Error code: 429 - rate_limit_exceeded: please try again in 12s")
+    model = _FakeModel({"json_schema": _FakeStructured(rate_limited), "function_calling": _FakeStructured()})
+    runner = StructuredRunner(model, _Schema, ("json_schema", "function_calling"))
+
+    with pytest.raises(Exception, match="rate_limit_exceeded"):
+        asyncio.run(runner.ainvoke(["m"]))
+    assert model.bindings == ["json_schema"], "must not burn the fallback on a rate limit"
+
+
+def test_last_error_is_raised_when_every_method_fails() -> None:
+    from app.llm.registry import StructuredRunner
+
+    model = _FakeModel({
+        "json_schema": _FakeStructured(Exception("schema unsupported")),
+        "function_calling": _FakeStructured(Exception("final failure")),
+    })
+    runner = StructuredRunner(model, _Schema, ("json_schema", "function_calling"))
+    with pytest.raises(Exception, match="final failure"):
+        asyncio.run(runner.ainvoke(["m"]))

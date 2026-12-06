@@ -13,7 +13,7 @@ from typing import Any
 
 from app.agents.base import ainvoke_with_retry
 from app.agents.critic.schemas import CriticAgentState, CritiqueOutput
-from app.llm.registry import get_model_for_role
+from app.llm.registry import structured_model
 from app.prompts import get_prompt
 
 logger = logging.getLogger(__name__)
@@ -66,7 +66,7 @@ async def critique_node(state: CriticAgentState) -> dict[str, Any]:
     prior_block = f"Findings from earlier iterations (compressed summary):\n{prior}\n\n" if prior else ""
 
     try:
-        model = get_model_for_role("critic").with_structured_output(CritiqueOutput)
+        model = structured_model("critic", CritiqueOutput)
 
         critique: CritiqueOutput = await ainvoke_with_retry(
             model,

@@ -35,7 +35,7 @@ from app.agents.writer.schemas import (
     ReportOutline,
     WriterAgentState,
 )
-from app.llm import get_model_for_agent
+from app.llm.registry import structured_model
 from app.prompts import get_prompt
 
 logger = logging.getLogger(__name__)
@@ -65,7 +65,7 @@ async def outline_node(state: WriterAgentState) -> dict[str, Any]:
     system_prompt = get_prompt("writer/outliner_phd").text if mode == "phd" else get_prompt("writer/outliner").text
 
     try:
-        model = get_model_for_agent("writer").with_structured_output(ReportOutline)
+        model = structured_model("writer", ReportOutline)
 
         outline: ReportOutline = await ainvoke_with_retry(
             model,
@@ -135,7 +135,7 @@ async def write_node(state: WriterAgentState) -> dict[str, Any]:
         # 1. Introduction
         # ------------------------------------------------------------------
         logger.info("WriterAgent: writing introduction.", extra={"session_id": state["session_id"]})
-        intro_model = get_model_for_agent("writer").with_structured_output(ProseSection)
+        intro_model = structured_model("writer", ProseSection)
         intro_result: ProseSection = await ainvoke_with_retry(
             intro_model,
             [
@@ -176,7 +176,7 @@ async def write_node(state: WriterAgentState) -> dict[str, Any]:
                 len(relevant_findings),
                 extra={"session_id": state["session_id"]},
             )
-            model = get_model_for_agent("writer").with_structured_output(BodySection)
+            model = structured_model("writer", BodySection)
             section: BodySection = await ainvoke_with_retry(
                 model,
                 [
@@ -215,7 +215,7 @@ async def write_node(state: WriterAgentState) -> dict[str, Any]:
         # 3. Synthesis
         # ------------------------------------------------------------------
         logger.info("WriterAgent: writing synthesis.", extra={"session_id": state["session_id"]})
-        synth_model = get_model_for_agent("writer").with_structured_output(ProseSection)
+        synth_model = structured_model("writer", ProseSection)
 
         sections_overview = "\n\n".join(
             f"Section '{s.heading}' (first 400 chars):\n{s.body[:400]}…"
@@ -245,7 +245,7 @@ async def write_node(state: WriterAgentState) -> dict[str, Any]:
         # 4. Conclusion
         # ------------------------------------------------------------------
         logger.info("WriterAgent: writing conclusion.", extra={"session_id": state["session_id"]})
-        concl_model = get_model_for_agent("writer").with_structured_output(ProseSection)
+        concl_model = structured_model("writer", ProseSection)
 
         gaps_text = "\n".join(f"- {g}" for g in outline.research_gaps)
         themes_text = "\n".join(f"- {t}" for t in outline.key_themes)
@@ -274,7 +274,7 @@ async def write_node(state: WriterAgentState) -> dict[str, Any]:
         phd_annotations: PhDAnnotations | None = None
         if mode == "phd":
             logger.info("WriterAgent: writing PhD annotations.", extra={"session_id": state["session_id"]})
-            phd_model = get_model_for_agent("writer").with_structured_output(PhDAnnotations)
+            phd_model = structured_model("writer", PhDAnnotations)
             all_findings_text = _format_findings_for_prompt(findings, citation_map)
 
             phd_annotations = await ainvoke_with_retry(

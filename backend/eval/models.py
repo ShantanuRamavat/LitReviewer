@@ -81,7 +81,7 @@ async def _judge_plan(query: str, queries: list[str]) -> PlanJudgement:
 
 async def benchmark_plan(model_spec: str, queries: list[dict[str, Any]]) -> dict[str, Any]:
     """Run the planner role on every query with ``model_spec`` and score it."""
-    from app.llm.registry import get_model_for_role  # noqa: PLC0415
+    from app.llm.registry import structured_model  # noqa: PLC0415
 
     year = datetime.now(UTC).year
     prompt = get_prompt("research/planner")
@@ -89,7 +89,7 @@ async def benchmark_plan(model_spec: str, queries: list[dict[str, Any]]) -> dict
 
     rows: list[dict[str, Any]] = []
     with patch_settings(model_planner=model_spec):
-        model = get_model_for_role("planner").with_structured_output(ResearchPlan)
+        model = structured_model("planner", ResearchPlan)
         for q in queries:
             start = time.monotonic()
             try:

@@ -35,7 +35,7 @@ from app.agents.base import ainvoke_with_retry
 from app.agents.research.schemas import FindingList, ResearchAgentState, ResearchPlan
 from app.config import get_settings
 from app.guardrails.sanitize import UNTRUSTED_CONTENT_NOTICE, wrap_untrusted
-from app.llm.registry import get_model_for_role
+from app.llm.registry import get_model_for_role, structured_model
 from app.prompts import get_prompt
 from app.rag.memory import recall, remember_web_results_background
 from app.tools.registry import RESEARCH_TOOLS, TOOLS_BY_NAME
@@ -57,7 +57,7 @@ async def plan_node(state: ResearchAgentState) -> dict[str, Any]:
         mode = state.get("mode", "general")
         year = datetime.now(UTC).year
         prompt = get_prompt("research/planner_phd" if mode == "phd" else "research/planner")
-        model = get_model_for_role("planner").with_structured_output(ResearchPlan)
+        model = structured_model("planner", ResearchPlan)
 
         human = f"Research query: {state['query']}"
         if state.get("prior_summary"):
@@ -237,7 +237,7 @@ async def synthesize_node(state: ResearchAgentState) -> dict[str, Any]:
 
     try:
         prompt = get_prompt("research/synthesizer")
-        model = get_model_for_role("synthesizer").with_structured_output(FindingList)
+        model = structured_model("synthesizer", FindingList)
         output: FindingList = await ainvoke_with_retry(
             model,
             [
