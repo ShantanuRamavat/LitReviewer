@@ -24,6 +24,10 @@
 9. [Data Flow: End-to-End Request Lifecycle](#9-data-flow-end-to-end-request-lifecycle)
 10. [Infrastructure & Deployment](#10-infrastructure--deployment)
 11. [Error Handling Strategy](#11-error-handling-strategy)
+12. [Guardrails & Verification](#12-guardrails--verification)
+13. [Cost, Latency & Context Engineering](#13-cost-latency--context-engineering)
+14. [Evaluation](#14-evaluation)
+15. [MCP Server](#15-mcp-server)
 
 ---
 
@@ -534,38 +538,60 @@ classDiagram
 
 Each agent receives a **two-part prompt**:
 
-1. **System Prompt** — Role definition, output format contract, and behavioral constraints. Fixed per agent.
+1. **System Prompt** — Role definition, output format contract, and behavioral constraints. Loaded from the versioned prompt store, not hard-coded in Python.
 2. **Human Prompt** — Dynamically assembled from `GraphState` at runtime: the query, current iteration context, and relevant prior outputs.
 
-Agents are instructed to return **structured JSON** conforming to their output schema. The base class validates the response against the Pydantic model before writing it to `GraphState`.
+Agents are instructed to return **structured JSON** conforming to their output schema, validated against the Pydantic model before it reaches `GraphState`.
 
 | Agent | Output Format | Key Constraint |
 |---|---|---|
-| ResearchAgent | `FindingList` | 13–20 findings; each must have a real source URL |
+| ResearchAgent | `FindingList` | 13–20 findings; each must cite a source that was actually retrieved |
 | FactCheckerAgent | `list[VerifiedFinding]` | Must process every finding; `confidence` must be 0.0–1.0 |
 | CriticAgent | `Critique` | `quality_score` must be 0.0–1.0; `gaps` must be specific, not generic |
-| WriterAgent | `Report` with inline citations | Outline → section-by-section writing; includes inline `[N]` markers and bibliography |
+| WriterAgent | `Report` with inline citations | Outline → section-by-section writing; inline `[N]` markers and bibliography |
+
+#### Prompt versioning
+
+Prompts live in `app/prompts/<agent>/<name>/vN.md`; `app/prompts/registry.json`
+names the active version of each. A prompt file is never edited once it has
+been evaluated — a change becomes `vN+1.md` and the registry is bumped, so an
+old version stays available for A/B comparison. `PROMPT_VERSIONS` pins versions
+at runtime without editing the registry, which is how the eval suite compares
+two variants. Every eval result carries `prompt_fingerprint`, a hash over all
+active prompt text, so a score can always be traced back to exact wording.
+
+#### Untrusted-content boundary
+
+Web text is data, never instruction. Before any fetched page reaches a model it
+passes `sanitize_web_text` (invisible characters, HTML/control tokens,
+role-prefixed lines and instruction-shaped sentences removed), and it is then
+wrapped in `<source url=...>` tags with the model told that anything inside
+them is evidence to analyse. Prompts that consume web text carry that notice
+explicitly; see §11 for the measured effect.
 
 ### 4.5 Tool Assignment per Agent
 
 ```mermaid
 graph LR
-    subgraph TOOLS["Available Tools"]
-        T1[TavilySearch\nReal-time web search]
-        T2[QdrantSearch\nVector similarity retrieval]
+    subgraph TOOLS["Function-calling tools (JSON schema, model-invoked)"]
+        T1[search_knowledge_base
+hybrid + reranked memory
+returns coverage verdict]
+        T2[web_search
+Tavily, cached, sanitised]
     end
 
     subgraph AGENTS["Agents"]
-        A1[ResearchAgent]
+        A1[ResearchAgent
+gather step]
         A2[FactCheckerAgent]
         A3[CriticAgent]
         A4[WriterAgent]
     end
 
-    A1 --> T1
-    A1 --> T2
-    A2 --> T1
-    A2 --> T2
+    A1 -->|decides per query| T1
+    A1 -->|only when memory insufficient| T2
+    A2 -->|fixed verification queries| T2
     A3 -.->|no tools| X1[ ]
     A4 -.->|no tools| X2[ ]
 
@@ -573,7 +599,29 @@ graph LR
     style X2 fill:none,stroke:none
 ```
 
-**Rationale:** CriticAgent, WriterAgent, and CitationAgent perform pure reasoning over data already in `GraphState`. Giving them tool access would risk introducing new unverified information at the synthesis stage, which violates the trust contract.
+The ResearchAgent's gather step is a **native tool-calling loop**: the
+`tool_agent` model is bound to both tools with their JSON schemas and decides
+which to call, in parallel, for up to `RESEARCH_MAX_TOOL_ROUNDS` rounds. The
+tools return two channels — a short sanitised summary the model reads, and a
+full structured artifact kept out of the prompt and collected by the node. If
+the provider fails at tool calling, or the loop gathers nothing, the node falls
+back to a deterministic pass (recall every planned query, web-search only the
+ones memory does not cover), so tool calling is an optimisation and never a
+single point of failure.
+
+**Rationale for withholding tools:** CriticAgent and WriterAgent reason purely
+over data already in `GraphState`. Tool access at synthesis time would let new,
+unverified information enter the report after fact-checking, breaking the
+trust contract.
+
+#### Model routing per role
+
+Every LLM job is a *role* (`planner`, `tool_agent`, `synthesizer`,
+`factchecker`, `critic`, `writer`, `citation_judge`, `compressor`, `qa`,
+`eval_judge`). `MODEL_<ROLE>=provider:model` routes each independently across
+Groq, OpenAI, Anthropic and Gemini, so a cheap model can write search queries
+while a strong one writes the report. Each role's model instance carries a
+usage callback, which is what makes per-agent cost attribution possible.
 
 ### 4.6 Quality Gate Edge Logic
 
@@ -598,28 +646,37 @@ flowchart TD
 
 ## 5. RAG Pipeline
 
+The knowledge base is persistent and shared across sessions ("memory"): every
+source fetched and every finished report is stored, and the research agent
+searches it before touching the web.
+
 ### 5.1 Full RAG Flow
 
 ```mermaid
 flowchart TD
-    subgraph INGEST["Ingestion Phase — runs during Research Agent"]
-        WEB[Web page content\nfrom Tavily results]
-        CHUNK[Text Chunker\nRecursiveCharacterTextSplitter\n512 tokens, 64 overlap]
-        EMBED[Embedder\nBAAI/bge-large-en-v1.5\n1024-dim vectors]
-        STORE[Qdrant Upsert\ncollection: research_docs\nwith session_id payload]
-        WEB --> CHUNK --> EMBED --> STORE
+    subgraph INGEST["Ingestion — web results (background) and finished reports"]
+        WEB[Sanitised source text]
+        CHUNK[Chunker\nRecursiveCharacterTextSplitter\n1200 chars, 200 overlap]
+        DENSE[Dense embedding\nBAAI/bge-large-en-v1.5\n1024-dim, cached]
+        SPARSE[BM25 term weights\napp.rag.sparse]
+        STORE[Qdrant upsert\nnamed vectors: dense + bm25\npayload: doc_type, session_id, source_url]
+        WEB --> CHUNK --> DENSE --> STORE
+        CHUNK --> SPARSE --> STORE
     end
 
-    subgraph RETRIEVE["Retrieval Phase — called by agents"]
-        QUERY[Agent query text]
-        QEMBED[Embed query\nsame model]
-        SEARCH[Qdrant cosine search\nfilter: session_id\ntop-k = 8]
-        RESULTS[Retrieved chunks\nwith scores and source_url]
-        CONTEXT[Inject into agent\nhuman prompt as context]
-        QUERY --> QEMBED --> SEARCH --> RESULTS --> CONTEXT
+    subgraph RETRIEVE["Retrieval — hybrid, then reranked"]
+        QUERY[Query text]
+        QD[Dense query vector]
+        QS[Sparse query terms]
+        FUSE[Qdrant RRF fusion\nprefetch 30 from each]
+        RERANK[Cross-encoder rerank\nBAAI/bge-reranker-base\nscores in 0..1]
+        TOPK[Top-k passages\n+ coverage verdict]
+        QUERY --> QD --> FUSE
+        QUERY --> QS --> FUSE
+        FUSE --> RERANK --> TOPK
     end
 
-    STORE -.->|same collection| SEARCH
+    STORE -.->|same collection| FUSE
 ```
 
 ### 5.2 Ingestion Pipeline Detail
@@ -627,62 +684,87 @@ flowchart TD
 ```mermaid
 sequenceDiagram
     participant RA as ResearchAgent
-    participant RAG as RAGService
-    participant EMB as Embedder
+    participant MEM as memory.remember_web_results
+    participant ING as rag.ingestion
+    participant EMB as Embedder (cached)
     participant QD as Qdrant
 
-    RA->>RAG: ingest(texts=[(text, url), ...], session_id)
-    loop for each text
-        RAG->>RAG: chunk(text, size=512, overlap=64)
-        Note over RAG: RecursiveCharacterTextSplitter
+    RA->>MEM: web results (fire-and-forget task)
+    MEM->>ING: ingest_documents(docs, session_id)
+    loop per document
+        ING->>ING: chunk(text)
+        ING->>ING: deterministic point ids
+        Note over ING: web/report: md5(doc_type:url:chunk text)\nupload: md5(session:url:index)
     end
-    RAG->>EMB: encode(all_chunks_batch)
-    Note over EMB: BAAI/bge-large-en-v1.5\nBatch size 32
-    EMB-->>RAG: vectors [n × 1024]
-    RAG->>QD: upsert(points=[{id, vector, payload}])
-    Note over QD: payload = {session_id, source_url,\nchunk_index, text, ingested_at}
-    QD-->>RAG: operation_id (async confirm)
-    RAG-->>RA: ingested_count
+    ING->>QD: retrieve(ids) — which chunks already exist?
+    QD-->>ING: existing ids
+    ING->>EMB: embed_documents(new chunks only)
+    Note over EMB: cache hit → no model call
+    EMB-->>ING: dense vectors
+    ING->>ING: encode_document() → BM25 sparse vectors
+    ING->>QD: upsert(points with dense + bm25)
 ```
+
+Re-fetching a page therefore costs nothing: its chunk ids already exist, so no
+embedding and no upsert happen.
 
 ### 5.3 Retrieval Pipeline Detail
 
 ```mermaid
 sequenceDiagram
-    participant AGT as Agent (Research or FactCheck)
-    participant TOOL as QdrantSearch Tool
+    participant AGT as Agent / tool call
+    participant RET as rag.retriever.retrieve
     participant EMB as Embedder
     participant QD as Qdrant
+    participant RR as Reranker
 
-    AGT->>TOOL: search(query="quantum error correction", session_id, k=8)
-    TOOL->>EMB: encode(query)
-    EMB-->>TOOL: query_vector [1024]
-    TOOL->>QD: search(collection="research_docs",\nvector=query_vector,\nfilter={session_id},\nlimit=8)
-    QD-->>TOOL: [{id, score, payload: {text, source_url}}]
-    TOOL->>TOOL: format_as_context(results)
-    TOOL-->>AGT: "Context from sources:\n[1] text... (source_url)\n[2] text..."
+    AGT->>RET: RetrievalQuery(text, k, doc_types, mode)
+    RET->>EMB: embed_query(text)  (cached)
+    RET->>RET: encode_query(text) → BM25 terms
+    RET->>QD: query_points(prefetch=[dense, bm25], FusionQuery(RRF))
+    Note over QD: filters applied per prefetch\n(session_id / source_url / doc_type)
+    QD-->>RET: fused candidates (30)
+    RET->>RR: score(query, passages)
+    RR-->>RET: probabilities in 0..1
+    RET-->>AGT: top-k, sorted by rerank score
 ```
+
+`RETRIEVAL_MODE` selects `dense`, `sparse` or `hybrid`; the eval suite measures
+all three plus reranking so the choice is backed by recall numbers rather than
+assumption.
 
 ### 5.4 Chunking Strategy
 
 | Parameter | Value | Rationale |
 |---|---|---|
-| Chunk size | 512 tokens | Fits well within LLM context; large enough for coherent facts |
-| Overlap | 64 tokens | Prevents splitting mid-sentence for claims spanning chunk boundaries |
-| Splitter | `RecursiveCharacterTextSplitter` | Respects paragraph → sentence → word hierarchy; better semantic boundaries than fixed-size |
-| Min chunk size | 100 tokens | Discard noise fragments (headers, footers, nav text) |
+| Chunk size | 1200 characters (≈300 tokens) | Safely inside the bge 512-token limit |
+| Overlap | 200 characters | Preserves claims spanning a boundary |
+| Splitter | `RecursiveCharacterTextSplitter` | Respects paragraph → sentence → word hierarchy |
+| Min chunk size | 50 characters | Discards nav/footer fragments |
 
-### 5.5 Embedding Model Details
+### 5.5 Embedding and Reranking Models
 
-| Property | Value |
-|---|---|
-| Model | BAAI/bge-large-en-v1.5 |
-| Dimensions | 1024 |
-| Max input tokens | 512 |
-| Distance metric | Cosine similarity |
-| Inference | CPU (MVP); batch size 32 |
-| Instruction prefix | `"Represent this sentence for searching relevant passages: "` (for queries) |
-| Normalization | L2-normalized embeddings (required for cosine via dot product) |
+| Property | Dense retriever | Reranker |
+|---|---|---|
+| Model | BAAI/bge-large-en-v1.5 | BAAI/bge-reranker-base |
+| Type | Bi-encoder (query and passage encoded apart) | Cross-encoder (pair read together) |
+| Dimensions | 1024 | n/a — outputs one logit per pair |
+| Scoring | Cosine on L2-normalised vectors | Sigmoid(logit) → 0..1 |
+| Where it runs | Every ingest and every query | Only on the ~30 fused candidates |
+| Query prefix | `"Represent this sentence for searching relevant passages: "` | none |
+
+### 5.6 Why Hybrid
+
+| Retriever | Strength | Failure mode |
+|---|---|---|
+| Dense (bge) | Paraphrase and synonym matching | Blurs rare exact tokens — model names, gene names, numbers |
+| BM25 (sparse) | Exact rare terms, acronyms, identifiers | No synonym or paraphrase matching |
+| RRF fusion | Needs no score calibration between the two | Cannot fix ordering inside the candidate set |
+| Cross-encoder rerank | Precise ordering; calibrated scores | Too slow to run over the whole corpus |
+
+The calibrated rerank score is also what the memory layer thresholds on to
+decide whether a question is already answered (`MEMORY_MIN_RERANK_SCORE`), which
+is why coverage is only claimed when reranking ran.
 
 ---
 
@@ -693,12 +775,16 @@ sequenceDiagram
 ```mermaid
 erDiagram
     QDRANT_POINT {
-        uuid id PK
-        float_array vector "1024 dims, cosine"
+        uuid id PK "deterministic: content-addressed for memory"
+        float_array dense "1024 dims, cosine"
+        sparse_vector bm25 "term weights, modifier=IDF"
+        string doc_type "web | report | upload (filterable)"
         string session_id "filterable keyword"
         string source_url "filterable keyword"
+        string title
         int chunk_index
         string text "full chunk text"
+        string query "search query that found it (web)"
         datetime ingested_at
     }
 ```
@@ -707,47 +793,58 @@ erDiagram
 
 | Setting | Value | Reason |
 |---|---|---|
-| Collection name | `research_docs` | Single collection; scoped by `session_id` filter |
-| Vector size | 1024 | Matches bge-large-en-v1.5 output dimensions |
-| Distance | Cosine | Standard for semantic similarity; works with normalized vectors |
-| Index type | HNSW | Production-grade ANN index; handles millions of vectors |
-| HNSW `m` | 16 | Controls graph connectivity; 16 is Qdrant default, good for 1M vectors |
-| HNSW `ef_construct` | 100 | Index build quality; higher = better recall at build cost |
-| `on_disk_payload` | false (MVP) | Keep payloads in memory for fast retrieval; switch to `true` for large deployments |
-| Quantization | None (MVP) | Full float32 precision; add scalar quantization post-MVP if memory is a concern |
+| Collection name | `litreviewer_kb` | Shared knowledge base; scoped by payload filters |
+| Named vector `dense` | 1024-d, cosine | Matches bge-large-en-v1.5 |
+| Named vector `bm25` | sparse, `modifier=IDF` | Qdrant keeps document frequencies and applies IDF server-side, so the client only sends term frequencies — real BM25 without a separate search engine |
+| Index type | HNSW (`m=16`, `ef_construct=100`) | Production ANN index |
+| `on_disk` | false (MVP) | Lowest latency while the corpus fits in RAM |
+| Quantization | None (MVP) | Add scalar quantization if memory becomes the constraint |
+
+A collection created before hybrid search lacks the `bm25` vector; startup
+detects this and fails loudly rather than silently degrading, so the fix
+(new `QDRANT_COLLECTION_NAME`, or drop the old collection) is explicit.
 
 ### 6.3 Payload Indexes
 
-Qdrant supports payload-level indexes for filtering. The following fields are indexed for efficient filtering:
-
 | Field | Index Type | Used By |
 |---|---|---|
-| `session_id` | Keyword | All retrievals — scopes search to current session |
-| `source_url` | Keyword | Deduplication check before ingesting a URL twice |
-| `ingested_at` | Datetime | Future: time-range filtering for incremental re-research |
+| `session_id` | Keyword | Session-scoped retrieval; report deletion |
+| `source_url` | Keyword | Follow-up questions scoped to a report's cited sources |
+| `doc_type` | Keyword | Separating web evidence from AI-written reports |
 
 ### 6.4 Data Lifecycle
 
 ```mermaid
 flowchart LR
-    INGEST[Document ingested\npoints upserted to Qdrant]
-    ACTIVE[Session active\npoints retrievable by agents]
-    COMPLETE[Session complete\npoints remain for report re-generation]
-    DELETE[User deletes session\npoints deleted by session_id filter]
+    FETCH[Source fetched\nsanitised, stored as doc_type=web]
+    SHARED[Shared memory\nreusable by every later session]
+    REPORT[Report finished\nsections stored as doc_type=report]
+    ASK[Follow-up questions\nanswered from both]
+    DELETE[Session deleted\nits report chunks removed\nweb sources kept]
 
-    INGEST --> ACTIVE --> COMPLETE --> DELETE
+    FETCH --> SHARED --> ASK
+    REPORT --> ASK
+    SHARED --> DELETE
 ```
 
-**Retention policy (MVP):** Qdrant points are kept indefinitely until the user deletes the session. On deletion, a `delete_by_filter(session_id=X)` removes all associated vectors. No background expiry in MVP.
+Deleting a session removes its report chunks but keeps the web sources: those
+are shared evidence, not the user's content, and discarding them would throw
+away the cost saving memory exists to provide.
+
+**Evidence vs. generated text.** The research agent recalls only
+`doc_type="web"`. Past reports are AI-written, so citing one as evidence in a
+new report would launder an unverified claim into a cited fact. Reports are
+searchable through the follow-up Q&A path, which answers *about* them.
 
 ### 6.5 Query Patterns
 
 | Query | Filter | Top-k | Called By |
 |---|---|---|---|
-| Semantic retrieval during research | `session_id == current` | 8 | ResearchAgent |
-| Semantic retrieval during fact-check | `session_id == current` | 5 | FactCheckerAgent |
-| Deduplication check | `source_url == url AND session_id == current` | 1 | RAGService (before ingest) |
-| Session cleanup | `session_id == target` | N/A — delete filter | History DELETE endpoint |
+| Memory recall before web search | `doc_type == web` | 8 | `search_knowledge_base` tool |
+| Report follow-up question | `(session_id == X OR source_url IN cited) ` | 6 | `POST /reports/{id}/ask` |
+| Knowledge-base question | `doc_type IN (web, report)` | 6 | `POST /memory/ask` |
+| Session-scoped upload retrieval | `session_id == X` | 8 | uploaded-document retrieval |
+| Report cleanup on delete | `session_id == X AND doc_type == report` | N/A — delete filter | `DELETE /history/{id}` |
 
 ---
 
@@ -1194,3 +1291,192 @@ flowchart TD
     WA_OK -->|No| WA_FAIL
     FC_FAIL --> WA_FAIL --> REPORT_MINIMAL
 ```
+
+---
+
+## 12. Guardrails & Verification
+
+Two independent guardrails, measured rather than asserted.
+
+### 12.1 Prompt-injection defence (input side)
+
+```mermaid
+flowchart LR
+    TAV[Tavily result]
+    SAN[sanitize_web_text\nstrip invisible chars, HTML,\ncontrol tokens, role lines,\ninstruction sentences]
+    CACHE[(Cache / Qdrant\nstores the sanitised text)]
+    WRAP["wrap_untrusted\n&lt;source url=...&gt; ... &lt;/source&gt;"]
+    LLM[Model\n+ untrusted-content notice]
+
+    TAV --> SAN --> CACHE --> WRAP --> LLM
+```
+
+Sanitisation happens once, at the boundary, before the text is cached or
+stored — so nothing downstream can forget to do it. Removal counts are logged
+per source and surfaced as `injection_flags`. `wrap_untrusted` also neutralises
+attempts to close the `<source>` tag early.
+
+The trade-off is acknowledged: a paper that *discusses* prompt injection may
+lose a quoted example sentence. The rest of the page survives, and the closed
+pattern list is deliberately narrow (see the 22 sanitiser tests, which assert
+both that injections are removed and that ordinary academic sentences are not).
+
+### 12.2 Citation checking (output side)
+
+```mermaid
+flowchart TD
+    REP[Finished report]
+    EXT[extract_claims\nsentences carrying 1 , 2,3 , 2 3 , 6-8 ]
+    PAIR[Pair each claim with the stored\ntext of the source it cites]
+    JUDGE{Verifier}
+    LLMJ[LLM judge\ncitation_judge role, batched]
+    NLI[Local NLI cross-encoder\nentailment probability]
+    VERDICT[supported / partial /\nunsupported / unverifiable]
+    ACTION{CITATION_GUARDRAIL_ACTION}
+    FLAG[Flag in API + UI]
+    REMOVE[Delete unsupported sentences]
+
+    REP --> EXT --> PAIR --> JUDGE
+    JUDGE -->|llm| LLMJ --> VERDICT
+    JUDGE -->|nli| NLI --> VERDICT
+    VERDICT --> ACTION
+    ACTION -->|flag| FLAG
+    ACTION -->|remove| REMOVE
+```
+
+Claims are checked against the **retrieved source text**, not the model's own
+paraphrase. A citation whose source text was not retained is `unverifiable` and
+excluded from the denominator rather than counted as a pass or a failure —
+otherwise the headline rate would quietly depend on how much text happened to
+be kept.
+
+`unsupported_rate = unsupported / (supported + partial + unsupported)`
+
+The node never fails the run: a verifier error is recorded and the report still
+ships, because losing a finished report to a broken checker is worse than
+shipping it unchecked and saying so.
+
+---
+
+## 13. Cost, Latency & Context Engineering
+
+### 13.1 Attribution model
+
+```mermaid
+flowchart TD
+    RUN["ResearchWorkflow.run()\ntrack_usage(session_id) → ContextVar"]
+    SPAN["agent_span('writer')\nwall clock + tool attribution"]
+    CB[UsageCallbackHandler\nper-role model instance]
+    TOOL[record_tool\nTavily / retrieval / rerank]
+    SUM[Usage summary\nby_agent, by_model, by_tool]
+    DB[(sessions.metadata_)]
+    API[GET /research/id/usage]
+
+    RUN --> SPAN --> CB --> SUM
+    SPAN --> TOOL --> SUM
+    SUM --> DB --> API
+```
+
+LangGraph runs nodes as asyncio tasks, and a task copies its context on
+creation, so a `ContextVar` recorder attributes every call to the report that
+caused it even when several reports run concurrently. Prices live in
+`app/llm/pricing.json`; an unpriced model reports `cost_usd: null` and sets
+`cost_complete: false` rather than silently reporting `$0`.
+
+### 13.2 Caching
+
+| Cached | Key | Default TTL | Effect |
+|---|---|---|---|
+| Tavily searches | query + result count + depth | 7 days | Repeated searches cost nothing and return instantly |
+| Embeddings | model + doc/query + exact text | 30 days | Re-ingesting a source skips the model entirely |
+
+Redis backs the cache in the API process; an in-process TTL dict backs it in
+eval scripts and tests. A cache failure is logged and treated as a miss, so
+caching can only ever save work, never break a run.
+
+### 13.3 Context compression
+
+On each loop the critic and the next planner need to know what earlier
+iterations found. Passing every finding verbatim grows the prompt linearly with
+iterations and repeats near-duplicate claims.
+
+| Mode | Behaviour | Cost |
+|---|---|---|
+| `off` | Raw findings forward (baseline for measurement) | 0 extra calls, largest prompt |
+| `extractive` | First sentence per distinct claim, grouped by source | 0 extra calls |
+| `llm` | Abstractive summary by the `compressor` role | 1 extra cheap call |
+
+Each run records `context_stats`: raw tokens the consumer would have received
+versus tokens actually sent, per iteration and per consumer. `eval.cli context`
+forces a second iteration and reports tokens saved against quality lost — the
+number that decides whether compression is worth it.
+
+---
+
+## 14. Evaluation
+
+Six suites, all writing JSON plus a summary table (`uv run python -m eval.cli <suite>`).
+
+| Suite | Question it answers | Needs |
+|---|---|---|
+| `retrieval` | recall@1/5/10 and MRR for BM25 vs dense vs hybrid, before and after reranking | Tavily (or `--corpus-file`) |
+| `models` | quality, cost and latency per model per role; recommends a routing table | Keys for each model compared |
+| `guardrails` | unsupported-claim rate with vs without the fact-checker; injection resistance | Full pipeline |
+| `prompts` | A/B two prompt versions end-to-end | Full pipeline |
+| `context` | tokens saved vs quality kept per compression mode | Full pipeline |
+| `cost` | cost and latency per report: cold vs cached vs memory | Full pipeline |
+
+### 14.1 Retrieval labelling
+
+The 50-question set (`eval/datasets/retrieval_qa.json`) stores known answers as
+alias lists. A passage counts as relevant when it contains an alias as a whole
+word, allowing common inflections — the answer-in-passage proxy used by
+open-domain QA work (DPR, Natural Questions). This needs no hand-labelled
+corpus, so the same questions can be measured against any corpus, including one
+built from the live web.
+
+Its two biases are reported with every result: a passage can contain the answer
+string without answering the question, and a passage can answer it in other
+words. Both apply equally to every configuration, so comparisons stay fair even
+where the absolute number is approximate.
+
+### 14.2 Honest reporting
+
+Each suite's JSON carries the inputs needed to interpret it: model routing,
+prompt fingerprint, corpus provenance, claim counts including the excluded
+`unverifiable` ones, and an explicit `caveats` list where the method has known
+limits. With a handful of queries per arm the variance is wide; the suites say
+so rather than presenting a single run as a measurement.
+
+---
+
+## 15. MCP Server
+
+`app/mcp_server.py` exposes the platform over the Model Context Protocol, so
+Claude Desktop, Claude Code or Cursor can run a literature review and ask
+follow-up questions.
+
+```mermaid
+flowchart LR
+    CLIENT[MCP client\nClaude Desktop / Cursor]
+    MCP[litreviewer MCP server\nstdio or streamable-http]
+    API[LitReviewer REST API]
+    WF[ResearchWorkflow\nagents, memory, guardrails]
+
+    CLIENT <-->|8 tools| MCP
+    MCP -->|httpx| API --> WF
+```
+
+| Tool | Purpose |
+|---|---|
+| `research` | Run a full review and return Markdown (reports progress while waiting) |
+| `start_research` / `get_research_status` / `get_report` | Same thing asynchronously |
+| `ask_report` | Follow-up question about one report |
+| `ask_knowledge_base` | Question across every past report and source |
+| `search_knowledge_base` | Raw hybrid search hits |
+| `get_run_usage` | Tokens, cost and latency per agent for a run |
+
+It is a thin client over the REST API rather than a second entry point into the
+agents: a run started from an MCP client is persisted, cost-tracked and visible
+in the web UI exactly like one started from the frontend, and the server starts
+instantly because it loads no models.

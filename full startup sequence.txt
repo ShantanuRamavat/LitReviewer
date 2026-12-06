@@ -30,3 +30,68 @@ To stop everything:
 # Stop Docker services
 docker compose -f litreviewer/infrastructure/docker-compose.yml down
 # Press Ctrl+C in the backend and frontend terminals
+
+
+================================================================================
+ONE-TIME NOTES FOR THE FIRST RUN AFTER THE HYBRID-RETRIEVAL UPGRADE
+================================================================================
+
+a) New Qdrant collection name (required)
+
+   Retrieval now uses two vectors per chunk: "dense" (bge embeddings) and
+   "bm25" (sparse keyword weights). The old "research_docs" collection has no
+   bm25 vector, so the backend refuses to start against it rather than quietly
+   losing keyword search.
+
+   backend/.env should contain:
+
+       QDRANT_COLLECTION_NAME=litreviewer_kb
+
+   The new collection is created automatically on first start and begins empty.
+   Nothing in the old collection is deleted; to reclaim the space later:
+
+       curl -X DELETE http://localhost:6333/collections/research_docs
+
+b) Reranker model download (~1.1 GB, first start only)
+
+   The cross-encoder BAAI/bge-reranker-base downloads into HF_HOME
+   (D:\hf_cache) the first time the backend starts, which adds several minutes.
+   Startup logs "Reranker ready." when it is done.
+
+   To skip it and start immediately (retrieval still works, just less
+   precisely, and memory stops claiming a question is "already known"):
+
+       RERANK_ENABLED=false
+
+c) What to expect in the logs
+
+       LLM routing by role.            -> which model each job will use
+       Reranker ready.                 -> cross-encoder loaded
+       Memory: stored web results.     -> sources being written to the knowledge base
+       Citation check complete.        -> cited claims verified against sources
+
+d) Optional extra terminal: MCP server (for Claude Desktop / Claude Code / Cursor)
+
+   Needs the backend from step 2 already running.
+
+       cd litreviewer/backend
+       uv run python -m app.mcp_server
+
+
+================================================================================
+EVALUATION RUNS (not part of normal startup - these call real models and cost money)
+================================================================================
+
+Needs Docker up (step 1) and the keys in backend/.env.
+
+    cd litreviewer/backend
+
+    uv run python -m eval.cli retrieval --rebuild      # recall@5 before/after reranking
+    uv run python -m eval.cli guardrails --queries 2   # unsupported-claim rate
+    uv run python -m eval.cli cost --queries 2         # cost per report: cold/cached/memory
+    uv run python -m eval.cli models --models groq:llama-3.1-8b-instant,gemini:gemini-2.5-flash
+    uv run python -m eval.cli context --queries 2      # tokens saved by compression
+    uv run python -m eval.cli prompts --variants research/synthesizer=v1 research/synthesizer=v2
+
+Each writes a JSON report in backend/ and prints a summary table.
+The offline test suite needs none of the above: cd litreviewer/backend && uv run pytest
