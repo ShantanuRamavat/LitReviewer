@@ -188,3 +188,26 @@ async def test_llm_judge_batches_and_maps_verdicts(monkeypatch: pytest.MonkeyPat
     assert result.supported == 1
     assert result.unsupported == 1
     assert result.unverifiable == 0
+
+
+# ---- provider-specific citation markers ------------------------------------
+
+
+def test_openai_style_markers_are_normalised() -> None:
+    from app.guardrails.citations import normalise_citation_markers
+
+    assert normalise_citation_markers("Willow suppressed errors【1†L1-L4】.") == "Willow suppressed errors[1]."
+    assert normalise_citation_markers("Two sources【2】【5†L9】 agree.") == "Two sources[2][5] agree."
+    assert normalise_citation_markers("Already canonical [3].") == "Already canonical [3]."
+    assert normalise_citation_markers("No citations at all.") == "No citations at all."
+
+
+def test_claims_with_alternative_markers_are_still_extracted() -> None:
+    report = {
+        "body_sections": [{"heading": "S", "body": "Willow went below threshold【1†L1-L4】."}],
+        "synthesis": "",
+        "conclusion": "",
+    }
+    claims = extract_claims(report)
+    assert len(claims) == 1
+    assert claims[0].citations == [1]

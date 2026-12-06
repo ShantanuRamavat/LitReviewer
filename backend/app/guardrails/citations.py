@@ -33,6 +33,11 @@ logger = logging.getLogger(__name__)
 Verdict = Literal["supported", "partial", "unsupported", "unverifiable"]
 
 _CITATION = re.compile(r"\[(\d+(?:\s*(?:[,;]|[-–—])\s*\d+)*)\]")
+# Some models (Groq's gpt-oss among them) emit OpenAI-style citation markers
+# such as 【1†L1-L4】 or 【2】 instead of [1]. Left as-is they are invisible to
+# the citation checker and render as noise in the UI, so every citation-bearing
+# text is normalised to [n] first.
+_ALT_CITATION = re.compile(r"【\s*(\d+)\s*(?:†[^】]*)?】")
 _SENTENCE = re.compile(r"(?<=[.!?])(?:\s*\[[\d,;\s–—-]+\])*\s+(?=[A-Z(\"'])")
 _BATCH = 8
 _SOURCE_CHARS = 1500
@@ -106,6 +111,11 @@ def _parse_numbers(group: str) -> list[int]:
     return nums
 
 
+def normalise_citation_markers(text: str) -> str:
+    """Rewrite provider-specific citation markers to the canonical ``[n]`` form."""
+    return _ALT_CITATION.sub(lambda m: f"[{m.group(1)}]", text)
+
+
 def report_sections(report: dict[str, Any]) -> list[tuple[str, str]]:
     """(section name, text) pairs that may contain citations."""
     sections = [
@@ -123,8 +133,8 @@ def split_sentences(text: str) -> list[str]:
 
 def extract_claims(report: dict[str, Any]) -> list[Claim]:
     claims: list[Claim] = []
-    for section, text in report_sections(report):
-        for sentence in split_sentences(text):
+    for section, raw_text in report_sections(report):
+        for sentence in split_sentences(normalise_citation_markers(raw_text)):
             nums: list[int] = []
             for group in _CITATION.findall(sentence):
                 nums.extend(_parse_numbers(group))
@@ -163,10 +173,10 @@ async def _judge_llm(
     claims: list[Claim], number_to_text: dict[int, str]
 ) -> dict[int, tuple[Verdict, str, float | None]]:
     from app.agents.base import ainvoke_with_retry  # noqa: PLC0415
-    from app.llm.registry import get_model_for_role  # noqa: PLC0415
+    from app.llm.registry import structured_model  # noqa: PLC0415
     from app.prompts import get_prompt  # noqa: PLC0415
 
-    model = get_model_for_role("citation_judge").with_structured_output(_JudgeBatch)
+    model = structured_model("citation_judge", _JudgeBatch)
     system = get_prompt("guardrails/citation_judge").text
     semaphore = asyncio.Semaphore(4)
 
