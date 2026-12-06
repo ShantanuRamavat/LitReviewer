@@ -87,6 +87,7 @@ async def synthetic_corpus(tmp_path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("RETRIEVAL_PREFETCH_K", "10")
     get_settings.cache_clear()
     embedder = _FakeEmbedder()
+    monkeypatch.setattr("app.rag.embedder.get_embedder", lambda: embedder)
     monkeypatch.setattr("app.rag.ingestion.get_embedder", lambda: embedder)
     monkeypatch.setattr("app.rag.retriever.get_embedder", lambda: embedder)
 
@@ -192,3 +193,18 @@ def test_table_renders() -> None:
     assert "hybrid+rerank" in table
     assert "0.70 → 0.82" in table
     assert "+120ms per query" in table
+
+
+async def test_sparse_only_run_needs_no_embedder(synthetic_corpus, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A BM25-only evaluation must not require the embedding model."""
+
+    def _no_embedder():  # noqa: ANN202
+        raise RuntimeError("Embedder has not been initialised.")
+
+    monkeypatch.setattr("app.rag.embedder.get_embedder", _no_embedder)
+    report = await run_retrieval_eval(
+        limit=3, corpus_file=synthetic_corpus, rebuild=False, collection=COLLECTION,
+        configurations=[("bm25", "sparse", False)],
+    )
+    assert report["configurations"][0]["label"] == "bm25"
+    assert report["configurations"][0]["questions"] == 3
