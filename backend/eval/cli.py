@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import logging
 import sys
 from pathlib import Path
@@ -45,6 +46,27 @@ DEFAULT_OUTPUTS = {
     "cost": "eval_cost.json",
     "iterations": "eval_results.json",
 }
+
+
+def _make_stdout_printable() -> None:
+    """Windows consoles default to cp1252, where printing the result tables
+    (which contain arrows and other non-cp1252 characters) raises
+    UnicodeEncodeError *after* the measurements are already done. Force UTF-8
+    and degrade anything unmappable rather than losing the run's output."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            with contextlib.suppress(OSError, ValueError):
+                reconfigure(encoding="utf-8", errors="replace")
+
+
+def safe_print(text: str) -> None:
+    """Print ``text``, replacing characters the console cannot encode."""
+    try:
+        print(text)
+    except UnicodeEncodeError:  # pragma: no cover - only on a legacy code page
+        encoding = getattr(sys.stdout, "encoding", None) or "ascii"
+        print(text.encode(encoding, "replace").decode(encoding, "replace"))
 
 
 def _setup_logging(level: str) -> None:
@@ -262,6 +284,7 @@ def main() -> None:
     iterations.add_argument("--dry-run", action="store_true", help="Only 2 queries — smoke test.")
 
     args = parser.parse_args()
+    _make_stdout_printable()
     _setup_logging(args.log_level)
     if not hasattr(args, "dry_run"):
         args.dry_run = False

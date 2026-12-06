@@ -238,6 +238,17 @@ async def measure_configuration(
 ) -> ConfigMetrics:
     metrics = ConfigMetrics(label=label, mode=mode, rerank=rerank, questions=len(questions))
 
+    # Warm-up: the first query of a run pays for a cold index and an uncached
+    # query embedding. Without this, whichever config runs first absorbs the
+    # cold cost and every later config looks artificially fast.
+    if questions:
+        await retrieve(
+            RetrievalQuery(
+                text=questions[0]["question"], k=_MAX_K, mode=mode, rerank=rerank, doc_types=["web"]
+            ),
+            collection_name=collection,
+        )
+
     for q in questions:
         start = time.monotonic()
         hits = await retrieve(
@@ -294,8 +305,25 @@ async def run_retrieval_eval(
         rebuild=rebuild,
     )
 
+    # Pre-embed every question before measuring anything. Query embeddings are
+    # cached, so without this the first config to need a dense vector pays for
+    # all 50 embeddings and every later config reads them from cache — which
+    # made dense look 20x slower than hybrid when they do the same work.
+    # Only needed when a config uses dense vectors, and never fatal: a
+    # sparse-only run requires no embedder at all.
+    configs = configurations or CONFIGURATIONS
+    if any(mode != "sparse" for _, mode, _ in configs):
+        try:
+            from app.rag.embedder import get_embedder  # noqa: PLC0415
+
+            embedder = get_embedder()
+            for q in questions:
+                await embedder.embed_query(q["question"])
+        except Exception as exc:
+            logger.warning("Could not pre-warm query embeddings (latency may be skewed): %s", exc)
+
     results = []
-    for label, mode, rerank in configurations or CONFIGURATIONS:
+    for label, mode, rerank in configs:
         results.append(
             (
                 await measure_configuration(questions, label, mode, rerank, collection=collection)
@@ -311,6 +339,12 @@ async def run_retrieval_eval(
         "embedding_model": settings.embedding_model,
         "reranker_model": settings.reranker_model,
         "labelling": "answer-in-passage (alias string match)",
+        "measurement_notes": [
+            "Each config is warmed up with one query before timing, so latency is measured warm.",
+            "All query embeddings are computed before measurement, so every config is timed with a warm embedding cache and latency reflects retrieval only.",
+            "Reranking latency is CPU-bound cross-encoder inference over retrieval_prefetch_k candidates.",
+            "The answer-in-passage label is a string match, which structurally favours BM25 — it rewards the same lexical overlap BM25 ranks on.",
+        ],
         "configurations": results,
         "headline": {
             "recall@5_before_rerank": baseline["recall@5"],
