@@ -63,7 +63,7 @@ from app.graph.state import ResearchWorkflowState, WorkflowOutput
 from app.llm.registry import describe_routing
 from app.observability.usage import track_usage
 from app.prompts import active_prompts
-from app.rag.memory import remember_report
+from app.rag.memory import remember_report_background
 
 logger = logging.getLogger(__name__)
 
@@ -241,10 +241,10 @@ class ResearchWorkflow:
         )
 
         if self._remember_reports:
-            try:
-                await remember_report(session_id, query, final_state["report"])
-            except Exception as exc:  # memory is best-effort
-                logger.warning("ResearchWorkflow: could not store report in memory: %s", exc)
+            # Scheduled, not awaited: the caller marks the session complete as
+            # soon as run() returns, and embedding the report takes seconds to
+            # minutes on CPU.
+            remember_report_background(session_id, query, final_state["report"])
 
         cited = {c.source_url for c in citations}
         return WorkflowOutput(

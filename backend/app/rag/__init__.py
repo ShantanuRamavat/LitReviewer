@@ -36,6 +36,7 @@ Submodules (internal implementation details — do not import directly):
 from app.rag.document_ingestion import ingest_file, ingest_files
 from app.rag.embedder import close_embedder, get_embedder, init_embedder
 from app.rag.ingestion import ingest_documents
+from app.rag.memory import recall, remember_report_background, remember_web_results_background
 from app.rag.retriever import retrieve
 from app.rag.schemas import (
     DocumentChunk,
@@ -59,6 +60,9 @@ __all__ = [
     "ingest_documents",
     # Retrieval
     "retrieve",
+    "recall",
+    "remember_report_background",
+    "remember_web_results_background",
     # Data types
     "DocumentInput",
     "DocumentMetadata",

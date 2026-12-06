@@ -151,6 +151,16 @@ def make_factcheck_node(agent: FactCheckerAgent) -> NodeFn:
             async with agent_span("factchecker"):
                 output = await _run(state["query"], state["session_id"], findings)
             verified = [f.model_dump() for f in output.verified_findings]
+            logger.info(
+                "Workflow: fact-checking complete.",
+                extra={
+                    "session_id": state["session_id"],
+                    "total": output.total_input,
+                    "verified": output.total_verified,
+                    "uncertain": output.total_uncertain,
+                    "disputed": output.total_disputed,
+                },
+            )
             prev = state.get("factcheck_stats") or {}
             return {
                 "verified_findings": verified,

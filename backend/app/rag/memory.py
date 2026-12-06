@@ -90,6 +90,29 @@ async def drain_background_tasks() -> None:
         await asyncio.gather(*list(_background), return_exceptions=True)
 
 
+def remember_report_background(session_id: str, query: str, report: dict[str, Any]) -> None:
+    """Fire-and-forget report ingestion.
+
+    Embedding a finished report takes seconds to minutes on CPU. Awaiting it
+    would hold the workflow open, so the API keeps reporting the session as
+    "running" and the user cannot see a report that is already written.
+    Failures are logged, never raised; ``drain_background_tasks`` flushes
+    pending writes at shutdown.
+    """
+    if not get_settings().memory_enabled:
+        return
+
+    async def _run() -> None:
+        try:
+            await remember_report(session_id, query, report)
+        except Exception as exc:
+            logger.warning("Memory: report ingestion failed.", extra={"error": str(exc)})
+
+    task = asyncio.create_task(_run())
+    _background.add(task)
+    task.add_done_callback(_background.discard)
+
+
 async def remember_report(session_id: str, query: str, report: dict[str, Any]) -> int:
     """Store each section of a finished report as searchable memory."""
     if not get_settings().memory_enabled:
@@ -178,6 +201,7 @@ async def answer_question(
     sources it cited (``source_urls``); without it, the whole knowledge base.
     """
     from app.agents.base import ainvoke_with_retry, message_text  # noqa: PLC0415
+    from app.guardrails.citations import normalise_citation_markers  # noqa: PLC0415
     from app.guardrails.sanitize import wrap_untrusted  # noqa: PLC0415
     from app.llm.registry import get_model_for_role, resolve_spec  # noqa: PLC0415
     from app.prompts import get_prompt  # noqa: PLC0415
@@ -208,7 +232,9 @@ async def answer_question(
             {"role": "human", "content": f"Context passages:\n{context}\n\nQuestion: {question}"},
         ],
     )
-    text = message_text(response)
+    # Normalise provider-specific citation markers so the [n] references match
+    # the passages below and the UI can render them.
+    text = normalise_citation_markers(message_text(response))
     used = {int(n) for n in re.findall(r"\[(\d+)\]", text)}
     sources = [
         {
