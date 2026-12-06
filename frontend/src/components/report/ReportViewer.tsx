@@ -1,6 +1,8 @@
 "use client";
 
 import { ExternalLink, FlaskConical } from "lucide-react";
+import { CitationCheckPanel } from "@/components/report/CitationCheckPanel";
+import { FollowUpPanel } from "@/components/report/FollowUpPanel";
 import { Separator } from "@/components/ui/separator";
 import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
@@ -11,7 +13,7 @@ interface ReportViewerProps {
 }
 
 export function ReportViewer({ output }: ReportViewerProps) {
-  const { title, introduction, content, word_count, citations } = output;
+  const { title, introduction, content, word_count, citations, citation_check, usage } = output;
   const { body_sections, synthesis, conclusion, phd_annotations } = content;
 
   return (
@@ -31,6 +33,9 @@ export function ReportViewer({ output }: ReportViewerProps) {
           )}
         </p>
       </header>
+
+      {/* ---- Verification + cost strip ---- */}
+      <CitationCheckPanel check={citation_check} usage={usage} />
 
       <Separator />
 
@@ -100,6 +105,11 @@ export function ReportViewer({ output }: ReportViewerProps) {
       <Section heading="References">
         <ReferenceList citations={citations} />
       </Section>
+
+      <Separator />
+
+      {/* ---- Follow-up questions (RAG over this report and the knowledge base) ---- */}
+      <FollowUpPanel reportId={output.id} />
     </article>
   );
 }

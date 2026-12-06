@@ -28,10 +28,63 @@ export interface ReportContent {
   phd_annotations?: PhDAnnotations | null;
 }
 
+export interface MemoryHit {
+  text: string;
+  source_url: string;
+  title: string;
+  doc_type: string;
+  score: number;
+  rerank_score?: number | null;
+}
+
 export interface ReportCitation {
   number: number;
   source_url: string;
   source_type: "rag" | "web";
+}
+
+/** One cited sentence, checked against the source it cites. */
+export interface ClaimVerdict {
+  id: number;
+  section: string;
+  sentence: string;
+  citations: number[];
+  verdict: "supported" | "partial" | "unsupported" | "unverifiable";
+  reason: string;
+  score?: number | null;
+}
+
+/** Result of the citation guardrail (null when the check is disabled). */
+export interface CitationCheck {
+  method: string;
+  total_claims: number;
+  checked: number;
+  supported: number;
+  partial: number;
+  unsupported: number;
+  unverifiable: number;
+  removed_sentences: number;
+  unsupported_rate: number;
+  partial_rate: number;
+  claims: ClaimVerdict[];
+  error?: string;
+}
+
+/** Tokens, dollars and seconds for one run (from the usage recorder). */
+export interface RunUsage {
+  total_cost_usd: number | null;
+  llm_cost_usd: number | null;
+  tool_cost_usd: number | null;
+  cost_complete: boolean;
+  input_tokens: number;
+  output_tokens: number;
+  llm_calls: number;
+  tool_calls: number;
+  cache_hits: number;
+  wall_seconds: number;
+  by_agent: Record<string, Record<string, number>>;
+  by_model: Record<string, Record<string, number>>;
+  by_tool: Record<string, Record<string, number>>;
 }
 
 /** Shape returned by GET /api/v1/reports/:id */
@@ -45,6 +98,28 @@ export interface WorkflowOutput {
   quality_score?: number;
   citations: ReportCitation[];
   created_at: string;
+  citation_check?: CitationCheck | null;
+  usage?: RunUsage | null;
+}
+
+/** A passage the follow-up answer drew on. */
+export interface AnswerSource {
+  number: number;
+  source_url: string;
+  title: string;
+  doc_type: string;
+  score: number;
+  cited: boolean;
+  snippet: string;
+}
+
+/** Response from POST /reports/:id/ask and POST /memory/ask. */
+export interface AskAnswer {
+  question: string;
+  answer: string;
+  sources: AnswerSource[];
+  model: string;
+  prompt_version: string;
 }
 
 // ---------------------------------------------------------------------------

@@ -8,9 +8,18 @@
  *   POST /api/v1/research/start    — kick off a research session
  *   GET  /api/v1/research/:id      — poll session status
  *   GET  /api/v1/reports/:id       — fetch the final report
+ *   POST /api/v1/reports/:id/ask   — follow-up question about one report
+ *   POST /api/v1/memory/ask        — question across every past report
+ *   GET  /api/v1/memory/search     — hybrid search over the knowledge base
  */
 
-import type { ResearchSession, WorkflowOutput, ResearchMode } from "@/lib/types";
+import type {
+  AskAnswer,
+  MemoryHit,
+  ResearchMode,
+  ResearchSession,
+  WorkflowOutput,
+} from "@/lib/types";
 
 const BASE = "/api/v1";
 
@@ -64,6 +73,47 @@ export async function getResearchSession(
 
 export async function getReport(reportId: string): Promise<WorkflowOutput> {
   return request<WorkflowOutput>(`/reports/${reportId}`);
+}
+
+// ---------------------------------------------------------------------------
+// Follow-up questions (RAG over stored reports and sources)
+// ---------------------------------------------------------------------------
+
+/** Ask about one report — answered from its sections and the sources it cited. */
+export async function askReport(
+  reportId: string,
+  question: string,
+  k = 6,
+): Promise<AskAnswer> {
+  return request(`/reports/${reportId}/ask`, {
+    method: "POST",
+    body: JSON.stringify({ question, k }),
+  });
+}
+
+/** Ask across everything researched so far. */
+export async function askKnowledgeBase(
+  question: string,
+  k = 6,
+): Promise<AskAnswer> {
+  return request("/memory/ask", {
+    method: "POST",
+    body: JSON.stringify({ question, k }),
+  });
+}
+
+/** Raw hybrid retrieval hits — used by the memory explorer. */
+export async function searchMemory(
+  query: string,
+  opts: { k?: number; mode?: "hybrid" | "dense" | "sparse"; rerank?: boolean } = {},
+): Promise<{ query: string; mode: string; reranked: boolean; hits: MemoryHit[] }> {
+  const params = new URLSearchParams({
+    q: query,
+    k: String(opts.k ?? 8),
+    mode: opts.mode ?? "hybrid",
+    rerank: String(opts.rerank ?? true),
+  });
+  return request(`/memory/search?${params.toString()}`);
 }
 
 // ---------------------------------------------------------------------------
