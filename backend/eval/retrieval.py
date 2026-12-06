@@ -23,11 +23,23 @@ configurations stay fair even where the absolute number is approximate.
 
 Corpus
 ------
-``build_corpus`` runs one web search per question and ingests the results into
-a separate Qdrant collection (default ``litreviewer_eval``), leaving the
-production knowledge base untouched.  ``--corpus-file`` ingests a local JSONL
-corpus instead (``{"text", "source_url", "title"}`` per line) for offline runs.
-Both are idempotent: an existing collection is reused unless ``--rebuild``.
+``build_corpus`` ingests into a separate Qdrant collection (default
+``litreviewer_eval``), leaving the production knowledge base untouched.  An
+existing collection is reused unless ``--rebuild``.
+
+Two corpus modes, because the choice decides what the metrics can show:
+
+``questions`` — one search per question. Every answer-bearing passage is then
+    almost certainly in anyone's top 5, so recall@5 saturates near 1.0 for
+    every configuration and cannot discriminate between them. Useful only as
+    a smoke test.
+``topics`` (default) — searches the question's *topic* rather than the
+    question, and adds distractor documents from unrelated domains. The
+    answer is no longer guaranteed to be retrievable, so recall has room to
+    move and reranking has something to fix.
+
+``--corpus-file`` ingests a local JSONL corpus instead
+(``{"text", "source_url", "title"}`` per line) for offline runs.
 
 Metrics per configuration: recall@1/5/10, MRR@10, mean latency.
 """
@@ -53,6 +65,22 @@ from app.tools.web_search import web_search
 logger = logging.getLogger(__name__)
 
 DATASET_PATH = Path(__file__).parent / "datasets" / "retrieval_qa.json"
+
+# Broad searches whose results are plausible-looking academic text for a
+# *different* question. These are what make the ranking task non-trivial:
+# without them, almost any retriever puts the answer in the top 5.
+DISTRACTOR_QUERIES = [
+    "machine learning model evaluation methodology survey",
+    "experimental reproducibility in computational research",
+    "statistical significance testing in empirical studies",
+    "research funding trends and institutional collaboration",
+    "peer review process and publication bias analysis",
+    "open access preprint repositories adoption",
+    "laboratory instrumentation calibration standards",
+    "science communication and public understanding",
+    "interdisciplinary research team dynamics",
+    "graduate training and doctoral supervision practices",
+]
 EVAL_COLLECTION = "litreviewer_eval"
 EVAL_SESSION = "eval-retrieval"
 
@@ -76,6 +104,29 @@ def load_questions(limit: int | None = None) -> list[dict[str, Any]]:
 # ---------------------------------------------------------------------------
 # Relevance labelling
 # ---------------------------------------------------------------------------
+
+
+_QUESTION_PREFIX = re.compile(
+    r"^(which|what|who|how|why|when|where)\b[^a-z0-9]*", re.I
+)
+_STOP_PHRASES = (
+    "is used", "are used", "is the", "are the", "does", "do ", "did ", "was ", "were ",
+)
+
+
+def _topic_query(question: dict[str, Any]) -> str:
+    """Turn a question into a topic search that does not contain its answer.
+
+    "Which quantum error-correcting code on a two-dimensional qubit lattice is
+    the leading route to fault tolerance?" becomes a domain-flavoured topic
+    search, so whether the answer passage is retrievable is what the metric
+    measures rather than something the corpus build guarantees.
+    """
+    text = _QUESTION_PREFIX.sub("", question["question"].rstrip("?")).strip()
+    for phrase in _STOP_PHRASES:
+        text = text.replace(phrase, " ")
+    words = [w for w in re.split(r"\s+", text) if len(w) > 2][:8]
+    return f"{' '.join(words)} {question['domain'].replace('_', ' ')} research"
 
 
 def _normalise(text: str) -> str:
@@ -121,6 +172,7 @@ async def build_corpus(
     corpus_file: Path | None = None,
     rebuild: bool = False,
     results_per_question: int = 10,
+    mode: str = "topics",
 ) -> dict[str, Any]:
     """Ensure the eval collection holds a corpus; return build stats."""
     client = get_qdrant_client()
@@ -152,12 +204,14 @@ async def build_corpus(
         ]
         source = f"file:{corpus_file.name}"
     else:
-        logger.info("Eval corpus: fetching web sources for %d questions.", len(questions))
+        if mode == "questions":
+            queries = [q["question"] for q in questions]
+        else:
+            # Topic searches: the answer is not handed to the retriever.
+            queries = [_topic_query(q) for q in questions] + DISTRACTOR_QUERIES
+        logger.info("Eval corpus: fetching web sources (mode=%s, %d queries).", mode, len(queries))
         batches = await asyncio.gather(
-            *[
-                web_search(q["question"], settings=settings, max_results=results_per_question)
-                for q in questions
-            ]
+            *[web_search(q, settings=settings, max_results=results_per_question) for q in queries]
         )
         docs = [
             DocumentInput(text=hit.content, source_url=hit.url, doc_type="web", title=hit.title)
@@ -165,7 +219,7 @@ async def build_corpus(
             for hit in batch
             if hit.content and hit.url
         ]
-        source = "web"
+        source = f"web:{mode}"
 
     # Deduplicate by URL so one page is ingested once.
     unique: dict[str, DocumentInput] = {}
