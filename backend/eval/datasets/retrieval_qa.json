@@ -1,0 +1,443 @@
+[
+  {
+    "id": "r01",
+    "domain": "ai_ml",
+    "question": "Which neural network architecture introduced self-attention as its core building block?",
+    "answer_aliases": [
+      "transformer"
+    ]
+  },
+  {
+    "id": "r02",
+    "domain": "ai_ml",
+    "question": "How does the cost of standard self-attention scale with sequence length?",
+    "answer_aliases": [
+      "quadratic",
+      "o(n^2)",
+      "o(n2)",
+      "n squared"
+    ]
+  },
+  {
+    "id": "r03",
+    "domain": "ai_ml",
+    "question": "Which fine-tuning method trains low-rank adapter matrices instead of all model weights?",
+    "answer_aliases": [
+      "lora",
+      "low-rank adaptation"
+    ]
+  },
+  {
+    "id": "r04",
+    "domain": "ai_ml",
+    "question": "Which positional encoding applies rotations to query and key vectors?",
+    "answer_aliases": [
+      "rotary",
+      "rope"
+    ]
+  },
+  {
+    "id": "r05",
+    "domain": "ai_ml",
+    "question": "Which attention implementation speeds up training by tiling computation in on-chip SRAM?",
+    "answer_aliases": [
+      "flashattention",
+      "flash attention"
+    ]
+  },
+  {
+    "id": "r06",
+    "domain": "ai_ml",
+    "question": "What does MoE stand for in large language model architectures?",
+    "answer_aliases": [
+      "mixture of experts",
+      "mixture-of-experts"
+    ]
+  },
+  {
+    "id": "r07",
+    "domain": "ai_ml",
+    "question": "Which decoding strategy samples from the smallest token set whose cumulative probability passes a threshold?",
+    "answer_aliases": [
+      "nucleus sampling",
+      "top-p",
+      "top p"
+    ]
+  },
+  {
+    "id": "r08",
+    "domain": "ai_ml",
+    "question": "Which pre-training objective trains a model to predict masked tokens in a sentence?",
+    "answer_aliases": [
+      "masked language model"
+    ]
+  },
+  {
+    "id": "r09",
+    "domain": "ai_ml",
+    "question": "Which alignment method trains a reward model from human preferences and optimises the policy with PPO?",
+    "answer_aliases": [
+      "rlhf",
+      "reinforcement learning from human feedback"
+    ]
+  },
+  {
+    "id": "r10",
+    "domain": "ai_ml",
+    "question": "Which normalisation layer is applied inside each transformer block?",
+    "answer_aliases": [
+      "layer normalization",
+      "layer normalisation",
+      "layernorm",
+      "layer norm"
+    ]
+  },
+  {
+    "id": "r11",
+    "domain": "biology",
+    "question": "Which enzyme cuts DNA in the CRISPR-Cas9 system?",
+    "answer_aliases": [
+      "cas9"
+    ]
+  },
+  {
+    "id": "r12",
+    "domain": "biology",
+    "question": "Which molecule directs Cas9 to its target DNA sequence?",
+    "answer_aliases": [
+      "guide rna",
+      "grna",
+      "sgrna",
+      "single-guide"
+    ]
+  },
+  {
+    "id": "r13",
+    "domain": "biology",
+    "question": "What delivery vehicle encapsulates the mRNA in COVID-19 vaccines?",
+    "answer_aliases": [
+      "lipid nanoparticle"
+    ]
+  },
+  {
+    "id": "r14",
+    "domain": "biology",
+    "question": "Which modified nucleoside reduces the innate immune response to therapeutic mRNA?",
+    "answer_aliases": [
+      "pseudouridine"
+    ]
+  },
+  {
+    "id": "r15",
+    "domain": "biology",
+    "question": "Which gene-editing technique uses a reverse transcriptase to write new sequence at a nicked site?",
+    "answer_aliases": [
+      "prime editing"
+    ]
+  },
+  {
+    "id": "r16",
+    "domain": "biology",
+    "question": "Which immune cells are genetically engineered in CAR-T cancer therapy?",
+    "answer_aliases": [
+      "t cell",
+      "t-cell"
+    ]
+  },
+  {
+    "id": "r17",
+    "domain": "biology",
+    "question": "Which enzyme amplifies DNA during a PCR reaction?",
+    "answer_aliases": [
+      "polymerase"
+    ]
+  },
+  {
+    "id": "r18",
+    "domain": "biology",
+    "question": "Which protein aggregates form the extracellular plaques seen in Alzheimer's disease?",
+    "answer_aliases": [
+      "amyloid"
+    ]
+  },
+  {
+    "id": "r19",
+    "domain": "biology",
+    "question": "Which neurotransmitter's reuptake is blocked by SSRI antidepressants?",
+    "answer_aliases": [
+      "serotonin"
+    ]
+  },
+  {
+    "id": "r20",
+    "domain": "biology",
+    "question": "Which organelle generates most of a cell's ATP?",
+    "answer_aliases": [
+      "mitochondri"
+    ]
+  },
+  {
+    "id": "r21",
+    "domain": "physics",
+    "question": "Which quantum error-correcting code on a two-dimensional qubit lattice is the leading route to fault tolerance?",
+    "answer_aliases": [
+      "surface code"
+    ]
+  },
+  {
+    "id": "r22",
+    "domain": "physics",
+    "question": "Which theorem states that an arbitrary unknown quantum state cannot be copied?",
+    "answer_aliases": [
+      "no-cloning",
+      "no cloning"
+    ]
+  },
+  {
+    "id": "r23",
+    "domain": "physics",
+    "question": "Which superconducting qubit design is used by Google and IBM processors?",
+    "answer_aliases": [
+      "transmon"
+    ]
+  },
+  {
+    "id": "r24",
+    "domain": "physics",
+    "question": "Which quantum algorithm factors large integers in polynomial time?",
+    "answer_aliases": [
+      "shor"
+    ]
+  },
+  {
+    "id": "r25",
+    "domain": "physics",
+    "question": "Which quantum algorithm gives a quadratic speed-up for unstructured search?",
+    "answer_aliases": [
+      "grover"
+    ]
+  },
+  {
+    "id": "r26",
+    "domain": "physics",
+    "question": "Which result says fault-tolerant quantum computing is possible once the physical error rate falls below a critical value?",
+    "answer_aliases": [
+      "threshold theorem",
+      "error threshold",
+      "threshold"
+    ]
+  },
+  {
+    "id": "r27",
+    "domain": "physics",
+    "question": "Which quantum correlation lets measurements on separated particles stay statistically linked?",
+    "answer_aliases": [
+      "entangle"
+    ]
+  },
+  {
+    "id": "r28",
+    "domain": "physics",
+    "question": "At what temperature range do superconducting quantum processors operate?",
+    "answer_aliases": [
+      "millikelvin",
+      "milli-kelvin",
+      "mk"
+    ]
+  },
+  {
+    "id": "r29",
+    "domain": "physics",
+    "question": "Which material is a single atomic layer of carbon?",
+    "answer_aliases": [
+      "graphene"
+    ]
+  },
+  {
+    "id": "r30",
+    "domain": "physics",
+    "question": "Which error-correction scheme encodes a qubit in the oscillations of a bosonic mode using grid states?",
+    "answer_aliases": [
+      "gkp",
+      "bosonic code",
+      "cat code"
+    ]
+  },
+  {
+    "id": "r31",
+    "domain": "climate",
+    "question": "Which technology captures carbon dioxide straight from ambient air?",
+    "answer_aliases": [
+      "direct air capture",
+      "dac"
+    ]
+  },
+  {
+    "id": "r32",
+    "domain": "climate",
+    "question": "Which greenhouse gas is released by ruminant livestock digestion?",
+    "answer_aliases": [
+      "methane"
+    ]
+  },
+  {
+    "id": "r33",
+    "domain": "climate",
+    "question": "Which rock type is used in Iceland to mineralise injected CO2?",
+    "answer_aliases": [
+      "basalt"
+    ]
+  },
+  {
+    "id": "r34",
+    "domain": "climate",
+    "question": "Which solvent class dominates post-combustion CO2 capture?",
+    "answer_aliases": [
+      "amine"
+    ]
+  },
+  {
+    "id": "r35",
+    "domain": "climate",
+    "question": "Which battery chemistry dominates grid-scale storage and electric vehicles?",
+    "answer_aliases": [
+      "lithium-ion",
+      "lithium ion",
+      "li-ion"
+    ]
+  },
+  {
+    "id": "r36",
+    "domain": "climate",
+    "question": "What is hydrogen made by electrolysis powered by renewable electricity called?",
+    "answer_aliases": [
+      "green hydrogen"
+    ]
+  },
+  {
+    "id": "r37",
+    "domain": "climate",
+    "question": "Which semiconductor material class is paired with silicon in record-efficiency tandem solar cells?",
+    "answer_aliases": [
+      "perovskite"
+    ]
+  },
+  {
+    "id": "r38",
+    "domain": "economics",
+    "question": "What are large-scale central bank asset purchases aimed at lowering long-term rates called?",
+    "answer_aliases": [
+      "quantitative easing",
+      "qe"
+    ]
+  },
+  {
+    "id": "r39",
+    "domain": "economics",
+    "question": "Which US statistic measures consumer price inflation?",
+    "answer_aliases": [
+      "consumer price index",
+      "cpi"
+    ]
+  },
+  {
+    "id": "r40",
+    "domain": "economics",
+    "question": "Which policy instrument do central banks raise to cool inflation?",
+    "answer_aliases": [
+      "interest rate",
+      "policy rate",
+      "federal funds rate"
+    ]
+  },
+  {
+    "id": "r41",
+    "domain": "cs_systems",
+    "question": "Which consensus algorithm was designed to be more understandable than Paxos?",
+    "answer_aliases": [
+      "raft"
+    ]
+  },
+  {
+    "id": "r42",
+    "domain": "cs_systems",
+    "question": "Which theorem limits a distributed store to two of consistency, availability and partition tolerance?",
+    "answer_aliases": [
+      "cap theorem",
+      "cap"
+    ]
+  },
+  {
+    "id": "r43",
+    "domain": "cs_systems",
+    "question": "Which probabilistic data structure tests set membership with false positives but no false negatives?",
+    "answer_aliases": [
+      "bloom filter"
+    ]
+  },
+  {
+    "id": "r44",
+    "domain": "cs_systems",
+    "question": "Which graph index do most vector databases use for approximate nearest-neighbour search?",
+    "answer_aliases": [
+      "hnsw",
+      "hierarchical navigable small world"
+    ]
+  },
+  {
+    "id": "r45",
+    "domain": "cs_systems",
+    "question": "Which lexical ranking function scores documents using term frequency, inverse document frequency and length normalisation?",
+    "answer_aliases": [
+      "bm25",
+      "okapi"
+    ]
+  },
+  {
+    "id": "r46",
+    "domain": "cs_systems",
+    "question": "Which method merges several ranked lists by summing the reciprocals of each item's rank?",
+    "answer_aliases": [
+      "reciprocal rank fusion",
+      "rrf"
+    ]
+  },
+  {
+    "id": "r47",
+    "domain": "cs_systems",
+    "question": "Which model type scores a query and a passage jointly and is used to rerank candidates?",
+    "answer_aliases": [
+      "cross-encoder",
+      "cross encoder"
+    ]
+  },
+  {
+    "id": "r48",
+    "domain": "cs_systems",
+    "question": "Which attack hides instructions inside content that a language model later reads?",
+    "answer_aliases": [
+      "prompt injection"
+    ]
+  },
+  {
+    "id": "r49",
+    "domain": "cs_systems",
+    "question": "Which technique grounds language model answers in retrieved documents?",
+    "answer_aliases": [
+      "retrieval-augmented generation",
+      "retrieval augmented generation",
+      "rag"
+    ]
+  },
+  {
+    "id": "r50",
+    "domain": "cs_systems",
+    "question": "Which retrieval approach embeds queries and passages into vectors with separate neural encoders?",
+    "answer_aliases": [
+      "dense retrieval",
+      "bi-encoder",
+      "dual encoder",
+      "bi encoder"
+    ]
+  }
+]

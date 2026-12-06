@@ -43,6 +43,9 @@ class IterationResult(BaseModel):
     citation_count: int
     queries_executed: int
     judge_score: JudgeScore
+    cost_usd: float | None = None
+    wall_seconds: float = 0.0
+    unsupported_rate: float | None = None
 
 
 class QueryEvalResult(BaseModel):

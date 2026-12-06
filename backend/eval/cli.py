@@ -1,41 +1,50 @@
 """
-CLI entry point for the Nexus Research evaluation harness.
+LitReviewer evaluation CLI.
 
-Usage
------
-    # Full run (all 20 queries)
-    uv run python -m eval.cli
+    uv run python -m eval.cli <suite> [options]
 
-    # Quick smoke-test with 2 queries
-    uv run python -m eval.cli --dry-run
-
-    # Run first N queries
-    uv run python -m eval.cli --queries 5
-
-    # Custom output path
-    uv run python -m eval.cli --output results/eval_2024.json
-
-    # Quieter logging
-    uv run python -m eval.cli --log-level WARNING
-
-Output
+Suites
 ------
-Prints a per-query comparison table and a summary block to stdout.
-Writes the full EvalReport as JSON to --output (default: eval_results.json).
+retrieval   BM25 vs dense vs hybrid, before and after reranking (recall@5, MRR)
+                uv run python -m eval.cli retrieval --rebuild
+                uv run python -m eval.cli retrieval --corpus-file corpus.jsonl   # offline
+models      quality / cost / latency per model, per role, with a routing recommendation
+                uv run python -m eval.cli models --models groq:llama-3.1-8b-instant,openai:gpt-4o-mini \
+                    --benchmarks plan --queries 3
+guardrails  unsupported-claim rate with vs without the fact-checker, plus a
+            planted prompt-injection test
+                uv run python -m eval.cli guardrails --queries 2
+prompts     A/B two prompt versions through the full pipeline
+                uv run python -m eval.cli prompts --variants research/synthesizer=v1 research/synthesizer=v2
+context     context compression: tokens saved vs quality kept
+                uv run python -m eval.cli context --queries 2
+cost        cost and latency per report: cold vs cached vs memory
+                uv run python -m eval.cli cost --queries 2
+iterations  the original single-pass vs multi-iteration report comparison
+                uv run python -m eval.cli iterations --dry-run
+
+Every suite writes a JSON report (``--output``) and prints a summary table.
+``retrieval`` needs no LLM keys when given ``--corpus-file``; the others call
+the configured models and cost real money.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
-import json
 import logging
 import sys
 from pathlib import Path
 
-# ---------------------------------------------------------------------------
-# Logging setup (must happen before any app imports so structlog sees the level)
-# ---------------------------------------------------------------------------
+DEFAULT_OUTPUTS = {
+    "retrieval": "eval_retrieval.json",
+    "models": "eval_models.json",
+    "guardrails": "eval_guardrails.json",
+    "prompts": "eval_prompts.json",
+    "context": "eval_context.json",
+    "cost": "eval_cost.json",
+    "iterations": "eval_results.json",
+}
 
 
 def _setup_logging(level: str) -> None:
@@ -46,222 +55,221 @@ def _setup_logging(level: str) -> None:
     )
 
 
-# ---------------------------------------------------------------------------
-# Table rendering (no third-party deps — plain text with aligned columns)
-# ---------------------------------------------------------------------------
+def _parse_variants(items: list[str]) -> list[dict[str, str]]:
+    """``research/synthesizer=v1`` → ``[{"research/synthesizer": "v1"}]``.
 
-_COL_WIDTHS = {
-    "id": 4,
-    "domain": 18,
-    "s_judge": 8,
-    "m_judge": 8,
-    "delta": 7,
-    "improved": 8,
-    "s_quality": 9,
-    "m_quality": 9,
-    "s_iters": 6,
-    "m_iters": 6,
-}
-
-_HEADER = (
-    f"{'ID':<{_COL_WIDTHS['id']}}  "
-    f"{'Domain':<{_COL_WIDTHS['domain']}}  "
-    f"{'1-iter':>{_COL_WIDTHS['s_judge']}}  "
-    f"{'N-iter':>{_COL_WIDTHS['m_judge']}}  "
-    f"{'Delta':>{_COL_WIDTHS['delta']}}  "
-    f"{'Better?':<{_COL_WIDTHS['improved']}}  "
-    f"{'Crit-1':>{_COL_WIDTHS['s_quality']}}  "
-    f"{'Crit-N':>{_COL_WIDTHS['m_quality']}}  "
-    f"{'It-1':>{_COL_WIDTHS['s_iters']}}  "
-    f"{'It-N':>{_COL_WIDTHS['m_iters']}}"
-)
-
-_SEPARATOR = "-" * len(_HEADER)
+    Several pins in one variant are separated by commas:
+    ``research/planner=v2,research/synthesizer=v2``.
+    """
+    variants: list[dict[str, str]] = []
+    for item in items:
+        variant: dict[str, str] = {}
+        for pair in item.split(","):
+            if not pair.strip():
+                continue
+            name, _, version = pair.partition("=")
+            if not version:
+                raise SystemExit(f"Bad --variants entry {pair!r}; expected name=version.")
+            variant[name.strip()] = version.strip()
+        variants.append(variant)
+    return variants
 
 
-def _format_row(result) -> str:
-    from eval.schemas import QueryEvalResult
+async def _run(args: argparse.Namespace) -> int:
+    from eval.common import services, write_json  # noqa: PLC0415
 
-    r: QueryEvalResult = result
+    output = args.output or DEFAULT_OUTPUTS[args.suite]
 
-    if r.error or not r.single_iter or not r.multi_iter:
-        return (
-            f"{r.query_id:<{_COL_WIDTHS['id']}}  "
-            f"{r.domain:<{_COL_WIDTHS['domain']}}  "
-            f"{'ERROR':<{_COL_WIDTHS['s_judge'] + _COL_WIDTHS['m_judge'] + 2}}  "
-            f"{str(r.error or 'unknown')[:40]}"
-        )
+    if args.suite == "retrieval":
+        from eval import retrieval  # noqa: PLC0415
 
-    s = r.single_iter
-    m = r.multi_iter
-    improved_str = "YES  +" if r.improved else ("NO" if r.delta < 0 else "TIE")
+        corpus_file = Path(args.corpus_file) if args.corpus_file else None
+        async with services(need_llm=False, collections=[retrieval.EVAL_COLLECTION]):
+            report = await retrieval.run_retrieval_eval(
+                limit=args.queries,
+                corpus_file=corpus_file,
+                rebuild=args.rebuild,
+            )
+        write_json(report, output)
+        print("\n" + retrieval.format_table(report))
 
-    return (
-        f"{r.query_id:<{_COL_WIDTHS['id']}}  "
-        f"{r.domain:<{_COL_WIDTHS['domain']}}  "
-        f"{s.judge_score.overall:>{_COL_WIDTHS['s_judge']}.2f}  "
-        f"{m.judge_score.overall:>{_COL_WIDTHS['m_judge']}.2f}  "
-        f"{r.delta:>+{_COL_WIDTHS['delta']}.2f}  "
-        f"{improved_str:<{_COL_WIDTHS['improved']}}  "
-        f"{s.self_reported_quality:>{_COL_WIDTHS['s_quality']}.2f}  "
-        f"{m.self_reported_quality:>{_COL_WIDTHS['m_quality']}.2f}  "
-        f"{s.iterations_completed:>{_COL_WIDTHS['s_iters']}}  "
-        f"{m.iterations_completed:>{_COL_WIDTHS['m_iters']}}"
-    )
+    elif args.suite == "models":
+        from eval import models as models_eval  # noqa: PLC0415
 
+        specs = [m.strip() for m in args.models.split(",") if m.strip()]
+        if not specs:
+            raise SystemExit(
+                "--models is required, e.g. --models groq:llama-3.1-8b-instant,openai:gpt-4o-mini"
+            )
+        benchmarks = [b.strip() for b in args.benchmarks.split(",") if b.strip()]
+        async with services():
+            report = await models_eval.run_model_eval(
+                specs,
+                benchmarks=benchmarks,
+                limit=args.queries,
+                mode=args.mode,
+                tolerance=args.tolerance,
+                output_path=output,
+            )
+        print("\n" + models_eval.format_table(report))
 
-def print_table(report) -> None:
-    from eval.schemas import EvalReport
+    elif args.suite == "guardrails":
+        from eval import guardrails  # noqa: PLC0415
 
-    r: EvalReport = report
+        async with services():
+            report = await guardrails.run_guardrail_eval(
+                limit=args.queries,
+                mode=args.mode,
+                method=args.method,
+                injection=not args.no_injection,
+                output_path=output,
+            )
+        print("\n" + guardrails.format_table(report))
 
-    print()
-    print("=" * len(_HEADER))
-    print("  NEXUS RESEARCH — EVALUATION RESULTS")
-    print(f"  Model: {r.llm_provider} / {r.llm_model}   MAX_ITERATIONS={r.max_iterations_tested}")
-    print(f"  Timestamp: {r.timestamp}")
-    print("=" * len(_HEADER))
-    print()
-    print("Columns: 1-iter/N-iter = judge score (1–5 avg), Delta = N-iter minus 1-iter,")
-    print("         Crit-1/Crit-N = Critic agent's self-reported quality, It = iterations run.")
-    print()
-    print(_HEADER)
-    print(_SEPARATOR)
+    elif args.suite in ("prompts", "context"):
+        from eval import prompts_eval  # noqa: PLC0415
 
-    for result in r.results:
-        print(_format_row(result))
+        async with services():
+            if args.suite == "prompts":
+                variants = _parse_variants(args.variants) if args.variants else [{}]
+                report = await prompts_eval.run_prompt_eval(
+                    variants, limit=args.queries, mode=args.mode, output_path=output
+                )
+            else:
+                methods = tuple(m.strip() for m in args.methods.split(",") if m.strip())
+                report = await prompts_eval.run_context_eval(
+                    methods=methods, limit=args.queries, mode=args.mode, output_path=output
+                )
+        print("\n" + prompts_eval.format_table(report))
 
-    print(_SEPARATOR)
+    elif args.suite == "cost":
+        from eval import cost as cost_eval  # noqa: PLC0415
 
-    if r.summary:
-        s = r.summary
-        print()
-        print("SUMMARY")
-        print(f"  Queries evaluated  : {s.queries_evaluated}  "
-              f"(failed: {r.failed_queries})")
-        print(f"  Judge score 1-iter : {s.avg_judge_single:.3f} / 5.00")
-        print(f"  Judge score N-iter : {s.avg_judge_multi:.3f} / 5.00")
-        print(f"  Average delta      : {s.avg_delta:+.3f}")
-        print(f"  Queries improved   : {s.pct_improved * 100:.1f}%")
-        print()
-        print("  N-iter dimension breakdown:")
-        print(f"    Factual coverage       : {s.avg_factual_coverage:.3f}")
-        print(f"    Citation groundedness  : {s.avg_citation_groundedness:.3f}")
-        print(f"    Coherence              : {s.avg_coherence:.3f}")
-        print(f"    Gap closure            : {s.avg_gap_closure:.3f}")
-        print()
-        print("  Self-reported quality (Critic agent):")
-        print(f"    1-iter average : {s.avg_self_reported_single:.3f}")
-        print(f"    N-iter average : {s.avg_self_reported_multi:.3f}")
+        async with services():
+            report = await cost_eval.run_cost_eval(
+                limit=args.queries, mode=args.mode, judge=not args.no_judge, output_path=output
+            )
+        print("\n" + cost_eval.format_table(report))
 
-        calibration_note = (
-            "  NOTE: Compare Crit-N vs N-iter judge scores per row to check "
-            "whether the Critic's self-reported quality tracks the independent judge."
-        )
-        print()
-        print(calibration_note)
+    elif args.suite == "iterations":
+        from eval.iterations import run_cli  # noqa: PLC0415
 
-    print()
+        args.output = output
+        return await run_cli(args)
 
-
-# ---------------------------------------------------------------------------
-# Progress callback (live updates during the run)
-# ---------------------------------------------------------------------------
-
-
-async def _progress(query_id: str, result) -> None:
-    if result.error:
-        print(f"  [{query_id}] FAILED — {result.error[:80]}")
-    elif result.single_iter and result.multi_iter:
-        s = result.single_iter.judge_score.overall
-        m = result.multi_iter.judge_score.overall
-        print(f"  [{query_id}] done  1-iter={s:.2f}  N-iter={m:.2f}  delta={result.delta:+.2f}")
-    sys.stdout.flush()
-
-
-# ---------------------------------------------------------------------------
-# Main
-# ---------------------------------------------------------------------------
-
-
-async def _main(args: argparse.Namespace) -> int:
-    _setup_logging(args.log_level)
-
-    queries_path = Path(__file__).parent / "queries.json"
-    with open(queries_path, encoding="utf-8") as f:
-        all_queries: list[dict] = json.load(f)
-
-    if args.dry_run:
-        queries = all_queries[:2]
-        print(f"Dry-run mode: evaluating {len(queries)} queries.")
-    elif args.queries:
-        queries = all_queries[: args.queries]
-        print(f"Evaluating first {len(queries)} queries.")
-    else:
-        queries = all_queries
-        print(f"Evaluating all {len(queries)} queries.")
-
-    output_path = args.output or "eval_results.json"
-    print(f"Results will be written to: {output_path}")
-    print()
-    print("Progress:")
-
-    # App imports are deferred so --help works without initialised services
-    from eval.harness import run_evaluation
-
-    try:
-        report = await run_evaluation(
-            queries=queries,
-            output_path=output_path,
-            progress_callback=_progress,
-        )
-    except KeyboardInterrupt:
-        print("\nInterrupted — partial results may have been saved.")
-        return 1
-    except Exception as exc:
-        logging.getLogger(__name__).exception("Evaluation failed: %s", exc)
-        return 1
-
-    print_table(report)
-    print(f"Full results written to: {output_path}")
+    print(f"\nFull results written to: {output}")
     return 0
+
+
+def _add_common(parser: argparse.ArgumentParser, *, default_queries: int | None) -> None:
+    parser.add_argument(
+        "--queries",
+        type=int,
+        default=default_queries,
+        metavar="N",
+        help="Use only the first N benchmark queries.",
+    )
+    parser.add_argument(
+        "--mode",
+        default="general",
+        choices=["general", "phd"],
+        help="Report mode for pipeline runs (default: general).",
+    )
+    parser.add_argument(
+        "--output", default=None, metavar="PATH", help="Where to write the JSON report."
+    )
+    parser.add_argument(
+        "--log-level", default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR"]
+    )
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Nexus Research evaluation harness — compares single-iteration vs multi-iteration reports.",
+        prog="eval.cli",
+        description="LitReviewer evaluation suites.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=__doc__,
     )
-    parser.add_argument(
-        "--queries",
-        type=int,
+    subparsers = parser.add_subparsers(dest="suite", required=True)
+
+    retrieval = subparsers.add_parser(
+        "retrieval", help="Retrieval quality: recall@k, MRR, rerank gain."
+    )
+    _add_common(retrieval, default_queries=None)
+    retrieval.add_argument(
+        "--rebuild", action="store_true", help="Rebuild the eval corpus from scratch."
+    )
+    retrieval.add_argument(
+        "--corpus-file",
         default=None,
-        metavar="N",
-        help="Evaluate only the first N queries (default: all 20).",
-    )
-    parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Evaluate only 2 queries — quick smoke-test.",
-    )
-    parser.add_argument(
-        "--output",
-        type=str,
-        default="eval_results.json",
         metavar="PATH",
-        help="Output file path for the JSON report (default: eval_results.json).",
-    )
-    parser.add_argument(
-        "--log-level",
-        type=str,
-        default="INFO",
-        choices=["DEBUG", "INFO", "WARNING", "ERROR"],
-        help="Logging level (default: INFO).",
+        help="JSONL corpus to ingest instead of searching the web (offline).",
     )
 
+    models = subparsers.add_parser("models", help="Compare models by quality, cost and latency.")
+    _add_common(models, default_queries=3)
+    models.add_argument(
+        "--models", required=True, metavar="SPECS", help="Comma-separated provider:model specs."
+    )
+    models.add_argument(
+        "--benchmarks",
+        default="plan",
+        metavar="LIST",
+        help="'plan' (cheap) and/or 'report' (full pipeline). Default: plan.",
+    )
+    models.add_argument(
+        "--tolerance",
+        type=float,
+        default=0.15,
+        help="Quality points to trade for a cheaper model (default: 0.15).",
+    )
+
+    guardrails = subparsers.add_parser(
+        "guardrails", help="Unsupported-claim rate and injection resistance."
+    )
+    _add_common(guardrails, default_queries=3)
+    guardrails.add_argument(
+        "--method", default=None, choices=["llm", "nli"], help="Citation checker."
+    )
+    guardrails.add_argument(
+        "--no-injection", action="store_true", help="Skip the prompt-injection suite."
+    )
+
+    prompts = subparsers.add_parser("prompts", help="A/B prompt versions.")
+    _add_common(prompts, default_queries=3)
+    prompts.add_argument(
+        "--variants",
+        nargs="+",
+        default=None,
+        metavar="NAME=VERSION",
+        help="One entry per arm; comma-separate several pins within an arm.",
+    )
+
+    context = subparsers.add_parser("context", help="Context compression: tokens saved vs quality.")
+    _add_common(context, default_queries=2)
+    context.add_argument("--methods", default="off,extractive,llm", metavar="LIST")
+
+    cost = subparsers.add_parser(
+        "cost", help="Cost and latency per report: cold vs cached vs memory."
+    )
+    _add_common(cost, default_queries=2)
+    cost.add_argument(
+        "--no-judge", action="store_true", help="Skip judging (cheaper, cost numbers only)."
+    )
+
+    iterations = subparsers.add_parser("iterations", help="Single-pass vs multi-iteration reports.")
+    _add_common(iterations, default_queries=None)
+    iterations.add_argument("--dry-run", action="store_true", help="Only 2 queries — smoke test.")
+
     args = parser.parse_args()
-    sys.exit(asyncio.run(_main(args)))
+    _setup_logging(args.log_level)
+    if not hasattr(args, "dry_run"):
+        args.dry_run = False
+    try:
+        sys.exit(asyncio.run(_run(args)))
+    except KeyboardInterrupt:
+        print("\nInterrupted — partial results may have been written.")
+        sys.exit(130)
 
 
 if __name__ == "__main__":

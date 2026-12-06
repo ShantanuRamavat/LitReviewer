@@ -1,8 +1,5 @@
 """
-Core evaluation harness for Nexus Research.
-
-Answers the question: does the multi-agent quality-gate loop actually produce
-better reports than a single research pass?
+Core evaluation harness: does the multi-agent loop beat a single pass?
 
 Approach
 --------
@@ -19,37 +16,24 @@ to the Critic's self-reported quality_score (avoiding grade-inflation bias).
 Settings patching
 -----------------
 ``route_after_critique`` in app/graph/nodes.py reads ``get_settings()`` lazily
-at call time.  We exploit this by temporarily setting the MAX_ITERATIONS env
-var and clearing the lru_cache before each run, then restoring afterwards.
-This is safe because the harness is single-threaded (asyncio event loop).
+at call time, so ``eval.common.patch_settings`` can force MAX_ITERATIONS per
+run (env var + lru_cache clear).  Safe because the harness is single-threaded.
 
 Service requirements
 --------------------
-The harness initialises the same services the lifespan would:
-  - LLM client (required)
-  - Sentence-transformers embedder (required for RAG)
-  - Qdrant vector client (optional; warns if unavailable, RAG returns empty)
-
-PostgreSQL and Redis are NOT required — they are used only by the API layer
-for session persistence and rate limiting, not by the core pipeline.
+``eval.common.services`` starts the LLM client, embedder, reranker and Qdrant.
+PostgreSQL and Redis are NOT required — they serve the API layer only.
 """
 
 from __future__ import annotations
 
-import asyncio
 import logging
-import os
 import uuid
-from contextlib import asynccontextmanager, contextmanager
-from datetime import datetime, timezone
-from typing import AsyncGenerator, Generator
+from datetime import UTC, datetime
 
-from app.config import Settings, get_settings
-from app.db.qdrant.client import close_qdrant_client, ensure_collection_exists, init_qdrant_client
+from app.config import get_settings
 from app.graph.workflow import ResearchWorkflow
-from app.llm import close_llm_client, get_llm_client, init_llm_client
-from app.rag import close_embedder, init_embedder
-
+from eval.common import patch_settings, services
 from eval.judge import score_report
 from eval.schemas import (
     EvalReport,
@@ -66,80 +50,9 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 
-@contextmanager
-def _patch_max_iterations(n: int) -> Generator[None, None, None]:
-    """Temporarily override MAX_ITERATIONS so get_settings() returns n.
-
-    Clears the lru_cache before and after to ensure all lazy reads inside
-    route_after_critique pick up the patched value.
-    """
-    original = os.environ.get("MAX_ITERATIONS")
-    os.environ["MAX_ITERATIONS"] = str(n)
-    get_settings.cache_clear()
-    try:
-        yield
-    finally:
-        if original is None:
-            os.environ.pop("MAX_ITERATIONS", None)
-        else:
-            os.environ["MAX_ITERATIONS"] = original
-        get_settings.cache_clear()
-
-
-# ---------------------------------------------------------------------------
-# Service lifecycle
-# ---------------------------------------------------------------------------
-
-
-@asynccontextmanager
-async def _services(settings: Settings) -> AsyncGenerator[None, None]:
-    """Initialise required services and tear them down on exit."""
-    # LLM — hard failure; cannot evaluate without it
-    init_llm_client(settings)
-    client = get_llm_client()
-    logger.info("Eval: LLM client ready. provider=%s model=%s", client.provider_name, client.model_name)
-
-    # Qdrant — soft failure; RAG returns empty results but web search still works
-    try:
-        init_qdrant_client(settings)
-        await ensure_collection_exists(settings)
-        logger.info("Eval: Qdrant client ready.")
-    except Exception as exc:
-        logger.warning("Eval: Qdrant unavailable — RAG queries will return empty. error=%s", exc)
-
-    # Embedder — hard failure; ResearchAgent requires it
-    await init_embedder(settings)
-    logger.info("Eval: Embedder ready. model=%s", settings.embedding_model)
-
-    try:
-        yield
-    finally:
-        close_embedder()
-        await close_qdrant_client()
-        close_llm_client()
-        logger.info("Eval: Services closed.")
-
-
 # ---------------------------------------------------------------------------
 # Per-query evaluation
 # ---------------------------------------------------------------------------
-
-
-def _capture_iteration_result(
-    label: str,
-    output,  # WorkflowOutput
-) -> IterationResult:
-    report_dict = output.report.model_dump()
-    return IterationResult(
-        label=label,
-        iterations_completed=output.iterations_completed,
-        self_reported_quality=output.quality_score,
-        word_count=output.report.word_count,
-        citation_count=len(output.citations),
-        queries_executed=len(output.queries_executed),
-        judge_score=None,  # type: ignore[arg-type]  # filled in after scoring
-        _report_dict=report_dict,  # type: ignore[call-arg]  # temp; not in schema
-    )
 
 
 async def evaluate_query(
@@ -167,7 +80,7 @@ async def evaluate_query(
     logger.info("Eval [%s]: starting single-iteration run.", query_id)
     single_session = str(uuid.uuid4())
     try:
-        with _patch_max_iterations(1):
+        with patch_settings(max_iterations=1):
             single_output = await workflow.run(query=query, session_id=single_session)
 
         single_report = single_output.report.model_dump()
@@ -186,7 +99,7 @@ async def evaluate_query(
     logger.info("Eval [%s]: starting full-iteration run (max=%d).", query_id, full_max_iterations)
     full_session = str(uuid.uuid4())
     try:
-        with _patch_max_iterations(full_max_iterations):
+        with patch_settings(max_iterations=full_max_iterations):
             full_output = await workflow.run(query=query, session_id=full_session)
 
         full_report = full_output.report.model_dump()
@@ -221,6 +134,9 @@ async def evaluate_query(
         citation_count=single_citations,
         queries_executed=len(single_output.queries_executed),
         judge_score=single_score,
+        cost_usd=single_output.usage.get("total_cost_usd"),
+        wall_seconds=single_output.usage.get("wall_seconds", 0.0),
+        unsupported_rate=(single_output.citation_check or {}).get("unsupported_rate"),
     )
     result.multi_iter = IterationResult(
         label="multi_iteration",
@@ -230,6 +146,9 @@ async def evaluate_query(
         citation_count=full_citations,
         queries_executed=len(full_output.queries_executed),
         judge_score=full_score,
+        cost_usd=full_output.usage.get("total_cost_usd"),
+        wall_seconds=full_output.usage.get("wall_seconds", 0.0),
+        unsupported_rate=(full_output.citation_check or {}).get("unsupported_rate"),
     )
     result.delta = round(full_score.overall - single_score.overall, 3)
     result.improved = result.delta > 0
@@ -309,7 +228,7 @@ async def run_evaluation(
     settings = get_settings()
 
     report = EvalReport(
-        timestamp=datetime.now(timezone.utc).isoformat(),
+        timestamp=datetime.now(UTC).isoformat(),
         llm_provider=settings.llm_provider,
         llm_model=getattr(settings, f"{settings.llm_provider}_model", "unknown"),
         max_iterations_tested=settings.max_iterations,
@@ -319,11 +238,11 @@ async def run_evaluation(
         results=[],
     )
 
-    async with _services(settings):
+    async with services(settings):
         # Compile the workflow graph once; reuse it across all queries.
         # The graph's routing reads get_settings() lazily, so our env-var
         # patch inside evaluate_query affects each run correctly.
-        workflow = ResearchWorkflow()
+        workflow = ResearchWorkflow(remember_reports=False)
 
         for i, q in enumerate(queries):
             logger.info(
