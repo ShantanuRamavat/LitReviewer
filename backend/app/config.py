@@ -11,6 +11,8 @@ from functools import lru_cache
 from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+SUPPORTED_PROVIDERS = ("groq", "anthropic", "gemini", "openai")
+
 
 class Settings(BaseSettings):
     """Validated application settings loaded from environment variables.
@@ -48,7 +50,7 @@ class Settings(BaseSettings):
     llm_provider: str = Field(
         default="groq",
         description=(
-            "Active LLM provider. Supported values: 'groq', 'anthropic'. "
+            "Active LLM provider. Supported values: 'groq', 'anthropic', 'gemini', 'openai'. "
             "Changing this value requires the corresponding API key to be set."
         ),
     )
@@ -90,6 +92,50 @@ class Settings(BaseSettings):
     )
 
     # -------------------------------------------------------------------------
+    # LLM — Google Gemini (alternative)
+    # -------------------------------------------------------------------------
+    gemini_api_key: SecretStr = Field(default="", description="Google AI Studio / Vertex AI API key.")
+    gemini_model: str = Field(
+        default="gemini-3.6-flash",
+        description="Gemini model identifier.",
+    )
+    gemini_temperature: float = Field(
+        default=0.2,
+        ge=0.0,
+        le=1.0,
+        description="LLM sampling temperature (lower = more deterministic).",
+    )
+
+    # -------------------------------------------------------------------------
+    # LLM — OpenAI (alternative)
+    # -------------------------------------------------------------------------
+    openai_api_key: SecretStr = Field(default="", description="OpenAI API key.")
+    openai_model: str = Field(default="gpt-4o-mini", description="OpenAI model identifier.")
+    openai_temperature: float = Field(default=0.2, ge=0.0, le=1.0)
+
+    # -------------------------------------------------------------------------
+    # LLM — Per-role model routing
+    #
+    # Each value is a model spec "provider:model" (e.g. "groq:llama-3.1-8b-instant",
+    # "anthropic:claude-sonnet-4-6", "openai:gpt-4o-mini").  A bare provider name
+    # ("groq") uses that provider's default model.  Empty = fall back to the
+    # agent-level provider override, then to LLM_PROVIDER.
+    #
+    # Roles map to individual LLM jobs, so a cheap model can write search
+    # queries while a strong model writes the final report.
+    # -------------------------------------------------------------------------
+    model_planner: str = Field(default="", description="Writes search queries (ResearchAgent).")
+    model_tool_agent: str = Field(default="", description="Decides which tools to call (ResearchAgent).")
+    model_synthesizer: str = Field(default="", description="Extracts findings from sources.")
+    model_factchecker: str = Field(default="", description="Verifies findings.")
+    model_critic: str = Field(default="", description="Scores research quality.")
+    model_writer: str = Field(default="", description="Writes the report sections.")
+    model_citation_judge: str = Field(default="", description="Checks claim ↔ source support.")
+    model_compressor: str = Field(default="", description="Summarises earlier findings.")
+    model_qa: str = Field(default="", description="Answers follow-up questions over memory.")
+    model_eval_judge: str = Field(default="", description="Independent judge used by eval scripts.")
+
+    # -------------------------------------------------------------------------
     # Web Search — Tavily
     # -------------------------------------------------------------------------
     tavily_api_key: SecretStr = Field(default="", description="Tavily Search API key.")
@@ -127,8 +173,11 @@ class Settings(BaseSettings):
         description="Qdrant REST API base URL.",
     )
     qdrant_collection_name: str = Field(
-        default="research_docs",
-        description="Name of the Qdrant collection used for research document embeddings.",
+        default="litreviewer_kb",
+        description=(
+            "Name of the Qdrant collection used as the knowledge base.  The collection "
+            "uses named vectors: 'dense' (bge, cosine) and 'bm25' (sparse, IDF modifier)."
+        ),
     )
 
     # -------------------------------------------------------------------------
@@ -211,6 +260,92 @@ class Settings(BaseSettings):
     )
 
     # -------------------------------------------------------------------------
+    # RAG — Hybrid retrieval + reranking
+    # -------------------------------------------------------------------------
+    retrieval_mode: str = Field(
+        default="hybrid",
+        description="'dense' (vector only), 'sparse' (BM25 only) or 'hybrid' (RRF fusion of both).",
+    )
+    retrieval_prefetch_k: int = Field(
+        default=30, ge=1, le=200,
+        description="Candidates fetched from each retriever before fusion / reranking.",
+    )
+    rerank_enabled: bool = Field(default=True, description="Rerank fused candidates with a cross-encoder.")
+    reranker_model: str = Field(
+        default="BAAI/bge-reranker-base",
+        description="sentence-transformers CrossEncoder used for reranking.",
+    )
+
+    # -------------------------------------------------------------------------
+    # Memory — persistent knowledge base across sessions
+    # -------------------------------------------------------------------------
+    memory_enabled: bool = Field(
+        default=True,
+        description="Store fetched sources + finished reports in Qdrant and search them before the web.",
+    )
+    memory_min_rerank_score: float = Field(
+        default=0.5, ge=0.0, le=1.0,
+        description=(
+            "A plan query counts as 'already known' when at least memory_min_hits "
+            "memory chunks score above this (reranker sigmoid score)."
+        ),
+    )
+    memory_min_hits: int = Field(default=3, ge=1, le=20)
+
+    # -------------------------------------------------------------------------
+    # Agents — behaviour toggles
+    # -------------------------------------------------------------------------
+    research_tool_calling: bool = Field(
+        default=True,
+        description=(
+            "ResearchAgent gathers sources through a native tool-calling loop (the model "
+            "decides when to call search_knowledge_base / web_search).  False = fixed pipeline."
+        ),
+    )
+    research_max_tool_rounds: int = Field(default=4, ge=1, le=10)
+    enable_factchecker: bool = Field(default=True, description="Run the FactChecker agent.")
+    drop_disputed_findings: bool = Field(
+        default=True,
+        description="Exclude findings the FactChecker marked verified=False before writing.",
+    )
+
+    # -------------------------------------------------------------------------
+    # Guardrails
+    # -------------------------------------------------------------------------
+    sanitize_web_content: bool = Field(
+        default=True, description="Strip instruction-like text from fetched pages (prompt-injection defence)."
+    )
+    citation_check_enabled: bool = Field(default=True, description="Check every cited claim against its source.")
+    citation_check_method: str = Field(default="llm", description="'llm' (judge model) or 'nli' (local NLI model).")
+    nli_model: str = Field(default="cross-encoder/nli-deberta-v3-base")
+    citation_guardrail_action: str = Field(
+        default="flag",
+        description="'flag' = report unsupported claims; 'remove' = also strip them from the report.",
+    )
+
+    # -------------------------------------------------------------------------
+    # Context engineering
+    # -------------------------------------------------------------------------
+    context_compression: str = Field(
+        default="extractive",
+        description=(
+            "How earlier-iteration findings are passed forward: 'off' (raw text), "
+            "'extractive' (first sentence + source, no LLM call) or 'llm' (summary by model_compressor)."
+        ),
+    )
+    prompt_versions: dict[str, str] = Field(
+        default_factory=dict,
+        description='Pin prompt versions, e.g. {"research/synthesizer": "v2"}. Unpinned = registry default.',
+    )
+
+    # -------------------------------------------------------------------------
+    # Caching
+    # -------------------------------------------------------------------------
+    cache_enabled: bool = Field(default=True, description="Cache web searches and embeddings.")
+    cache_search_ttl_seconds: int = Field(default=7 * 24 * 3600, ge=60)
+    cache_embedding_ttl_seconds: int = Field(default=30 * 24 * 3600, ge=60)
+
+    # -------------------------------------------------------------------------
     # Rate limiting
     # -------------------------------------------------------------------------
     rate_limit_per_minute: int = Field(
@@ -236,7 +371,7 @@ class Settings(BaseSettings):
     def validate_llm_provider(cls, value: str) -> str:
         """Normalise provider name to lowercase and validate against known values."""
         lower = value.lower()
-        allowed = {"groq", "anthropic"}
+        allowed = set(SUPPORTED_PROVIDERS)
         if lower not in allowed:
             raise ValueError(
                 f"llm_provider must be one of {allowed}, got '{value}'."
@@ -250,10 +385,59 @@ class Settings(BaseSettings):
         if not value:
             return value
         lower = value.lower()
-        allowed = {"groq", "anthropic"}
+        allowed = set(SUPPORTED_PROVIDERS)
         if lower not in allowed:
             raise ValueError(f"agent LLM provider must be one of {allowed} or empty, got {value!r}")
         return lower
+
+    @field_validator("retrieval_mode")
+    @classmethod
+    def validate_retrieval_mode(cls, value: str) -> str:
+        lower = value.lower()
+        if lower not in {"dense", "sparse", "hybrid"}:
+            raise ValueError(f"retrieval_mode must be dense|sparse|hybrid, got {value!r}")
+        return lower
+
+    @field_validator("citation_check_method")
+    @classmethod
+    def validate_citation_method(cls, value: str) -> str:
+        lower = value.lower()
+        if lower not in {"llm", "nli"}:
+            raise ValueError(f"citation_check_method must be llm|nli, got {value!r}")
+        return lower
+
+    @field_validator("citation_guardrail_action")
+    @classmethod
+    def validate_guardrail_action(cls, value: str) -> str:
+        lower = value.lower()
+        if lower not in {"flag", "remove"}:
+            raise ValueError(f"citation_guardrail_action must be flag|remove, got {value!r}")
+        return lower
+
+    @field_validator("context_compression")
+    @classmethod
+    def validate_compression(cls, value: str) -> str:
+        lower = value.lower()
+        if lower not in {"off", "extractive", "llm"}:
+            raise ValueError(f"context_compression must be off|extractive|llm, got {value!r}")
+        return lower
+
+    @field_validator(
+        "model_planner", "model_tool_agent", "model_synthesizer", "model_factchecker",
+        "model_critic", "model_writer", "model_citation_judge", "model_compressor",
+        "model_qa", "model_eval_judge",
+    )
+    @classmethod
+    def validate_model_spec(cls, value: str) -> str:
+        """Accept '', 'provider' or 'provider:model'."""
+        if not value:
+            return value
+        provider = value.split(":", 1)[0].lower()
+        if provider not in SUPPORTED_PROVIDERS:
+            raise ValueError(
+                f"model spec {value!r} must start with one of {SUPPORTED_PROVIDERS} (format provider:model)"
+            )
+        return value
 
     @field_validator("log_level")
     @classmethod

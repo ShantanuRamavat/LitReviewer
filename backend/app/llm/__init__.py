@@ -29,7 +29,13 @@ Quick reference
 """
 
 from app.llm.base import LLMMessage, LLMResponse
-from app.llm.client import LLMClient, close_llm_client, get_llm_client, get_model_for_agent, init_llm_client
+from app.llm.client import (
+    LLMClient,
+    close_llm_client,
+    get_llm_client,
+    get_model_for_agent,
+    init_llm_client,
+)
 from app.llm.exceptions import (
     LLMAuthError,
     LLMBadRequestError,
@@ -61,3 +67,13 @@ __all__ = [
     "LLMRetryExhaustedError",
     "LLMProviderNotConfiguredError",
 ]
+
+from app.llm.registry import (  # noqa: E402
+    ROLES,
+    clear_model_cache,
+    describe_routing,
+    get_model_for_role,
+    resolve_spec,
+)
+
+__all__ += ["ROLES", "clear_model_cache", "describe_routing", "get_model_for_role", "resolve_spec"]

@@ -18,6 +18,11 @@ The active provider is determined by ``settings.llm_provider``:
 
     LLM_PROVIDER=groq      → GroqProvider  (default)
     LLM_PROVIDER=anthropic → AnthropicProvider
+    LLM_PROVIDER=gemini    → GeminiProvider
+    LLM_PROVIDER=openai    → OpenAIProvider
+
+Per-role routing (MODEL_PLANNER=groq:llama-3.1-8b-instant, …) is handled by
+``app.llm.registry``; agents obtain models through ``get_model_for_role``.
 
 Adding a new provider requires only:
 1. A new file in ``app/llm/providers/``.
@@ -27,13 +32,12 @@ Adding a new provider requires only:
 
 import logging
 import time
-
 from typing import Any, TypeVar
 
 from langchain_core.language_models import BaseChatModel
 from pydantic import BaseModel
 
-from app.config import Settings, get_settings
+from app.config import Settings
 from app.core.exceptions import ConfigurationError
 from app.llm.base import BaseLLMProvider, LLMMessage, LLMResponse
 from app.llm.exceptions import LLMProviderNotConfiguredError
@@ -45,9 +49,6 @@ logger = logging.getLogger(__name__)
 
 # Process-level singleton — populated by init_llm_client().
 _client: "LLMClient | None" = None
-
-# Per-provider model cache for agent overrides (provider_name → BaseChatModel).
-_agent_models: dict[str, "BaseChatModel"] = {}
 
 
 def _create_provider(settings: Settings) -> BaseLLMProvider:
@@ -100,84 +101,52 @@ def _create_provider(settings: Settings) -> BaseLLMProvider:
             temperature=settings.groq_temperature,
         )
 
-    # ---- Future providers ----------------------------------------------------
-    # if provider == "openai":
-    #     from app.llm.providers.openai import OpenAIProvider
-    #     return OpenAIProvider(...)
-    # --------------------------------------------------------------------------
+    if provider == "gemini":
+        api_key = settings.gemini_api_key.get_secret_value()
+        if not api_key:
+            raise LLMProviderNotConfiguredError(
+                detail="GEMINI_API_KEY is not set. Get a key at https://aistudio.google.com/apikey",
+                provider="gemini",
+            )
+        from app.llm.providers.gemini import GeminiProvider  # noqa: PLC0415
+
+        return GeminiProvider(
+            api_key=api_key,
+            model=settings.gemini_model,
+            temperature=settings.gemini_temperature,
+        )
+
+    if provider == "openai":
+        api_key = settings.openai_api_key.get_secret_value()
+        if not api_key:
+            raise LLMProviderNotConfiguredError(
+                detail="OPENAI_API_KEY is not set.",
+                provider="openai",
+            )
+        from app.llm.providers.openai import OpenAIProvider  # noqa: PLC0415
+
+        return OpenAIProvider(
+            api_key=api_key,
+            model=settings.openai_model,
+            temperature=settings.openai_temperature,
+        )
 
     raise ConfigurationError(
         f"Unknown LLM provider: {settings.llm_provider!r}. "
-        f"Supported values: 'groq', 'anthropic'. "
+        f"Supported values: 'groq', 'anthropic', 'gemini', 'openai'. "
         f"Set the LLM_PROVIDER environment variable to a supported provider."
     )
 
 
-def _create_chat_model(provider: str, settings: Settings) -> "BaseChatModel":
-    """Instantiate a raw LangChain BaseChatModel for *provider* using *settings*.
-
-    Used by ``get_model_for_agent`` to build per-agent model instances when an
-    agent's provider differs from the global ``llm_provider``.  The returned
-    model is **not** wrapped in an ``LLMClient`` — agents use it directly via
-    ``.with_structured_output()`` / ``.ainvoke()``.
-    """
-    if provider == "groq":
-        from langchain_groq import ChatGroq  # noqa: PLC0415
-
-        return ChatGroq(
-            model=settings.groq_model,
-            api_key=settings.groq_api_key.get_secret_value(),
-            temperature=settings.groq_temperature,
-            max_retries=0,
-        )
-
-    if provider == "anthropic":
-        from langchain_anthropic import ChatAnthropic  # noqa: PLC0415
-
-        return ChatAnthropic(
-            model=settings.anthropic_model,
-            api_key=settings.anthropic_api_key.get_secret_value(),
-            temperature=settings.anthropic_temperature,
-            max_retries=0,
-        )
-
-    raise ConfigurationError(
-        f"Unknown LLM provider for agent override: {provider!r}. "
-        "Supported values: 'groq', 'anthropic'."
-    )
-
-
 def get_model_for_agent(agent: str) -> "BaseChatModel":
-    """Return the appropriate BaseChatModel for *agent*, respecting per-agent overrides.
+    """Return the chat model for *agent* (treated as a role).
 
-    Checks ``settings.{agent}_llm_provider`` for an override.  If the override
-    matches the global provider (or is empty), the main singleton client's model
-    is returned — no extra connection is created.  Otherwise a cached per-provider
-    model is created on first call and reused on subsequent calls.
-
-    Args:
-        agent: Agent name key — one of ``"research"``, ``"writer"``,
-               ``"critic"``, ``"factchecker"``.
-
-    Returns:
-        A ``BaseChatModel`` instance ready for ``.with_structured_output()``
-        and ``.ainvoke()`` calls.
+    Thin wrapper kept for backward compatibility — model construction, per-role
+    routing and usage tracking live in ``app.llm.registry``.
     """
-    settings = get_settings()
-    override: str = getattr(settings, f"{agent}_llm_provider", "")
-    provider = override or settings.llm_provider
+    from app.llm.registry import get_model_for_role  # noqa: PLC0415
 
-    # Re-use the global client when the provider is the same — avoids a second
-    # connection object and keeps logging/retry behaviour consistent.
-    if provider == settings.llm_provider:
-        return get_llm_client().get_model()
-
-    # Cache by provider name so each provider gets exactly one model instance.
-    if provider not in _agent_models:
-        logger.info("Creating per-agent LLM model.", extra={"agent": agent, "provider": provider})
-        _agent_models[provider] = _create_chat_model(provider, settings)
-
-    return _agent_models[provider]
+    return get_model_for_role(agent)
 
 
 def init_llm_client(settings: Settings) -> None:

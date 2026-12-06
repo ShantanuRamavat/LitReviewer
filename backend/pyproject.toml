@@ -34,6 +34,12 @@ dependencies = [
     "sentence-transformers>=3.0.0",     # BAAI/bge-large-en-v1.5 embedding model
     "langchain-text-splitters>=0.3.0",  # RecursiveCharacterTextSplitter
     "pypdf>=4.0.0",                     # Pure-Python PDF text extraction
+    # LLM — additional providers
+    "langchain-openai>=0.3.0",          # ChatOpenAI (GPT models)
+    "langchain-google-genai>=2.0.0",    # ChatGoogleGenerativeAI (Gemini)
+    "tiktoken>=0.7.0",                  # Token counting for context-compression metrics
+    # MCP server (exposes the research agent to Claude Desktop / Cursor)
+    "mcp>=2.0.0",
 ]
 
 [tool.uv]

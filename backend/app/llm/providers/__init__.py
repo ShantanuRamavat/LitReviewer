@@ -7,5 +7,7 @@ files need to change except ``app/llm/client.py``.
 Current providers
 -----------------
 - ``groq``      — Groq (llama-3.3-70b-versatile) via ``langchain-groq`` — primary
-- ``anthropic`` — Anthropic Claude via ``langchain-anthropic`` — alternative
+- ``anthropic`` — Anthropic Claude via ``langchain-anthropic``
+- ``gemini``    — Google Gemini via ``langchain-google-genai``
+- ``openai``    — OpenAI GPT via ``langchain-openai``
 """
