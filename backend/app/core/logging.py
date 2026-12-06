@@ -17,6 +17,7 @@ line emitted during a request because ``RequestIDMiddleware`` calls
 ``structlog.contextvars.bind_contextvars`` on each incoming request.
 """
 
+import contextlib
 import logging
 import sys
 
@@ -37,6 +38,18 @@ def configure_logging(settings: Settings) -> None:
             ``environment`` fields control renderer selection.
     """
     log_level = getattr(logging, settings.log_level, logging.INFO)
+
+    # Windows consoles default to a legacy code page (cp1252), where printing a
+    # log line containing an em dash, an arrow or a rendered traceback's box
+    # characters raises UnicodeEncodeError *from inside the logger* — which can
+    # take down the request that was being logged.  Force UTF-8 and degrade
+    # unmappable characters instead of raising.
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            # A detached or already-replaced stream can refuse this; it is not fatal.
+            with contextlib.suppress(OSError, ValueError):  # pragma: no cover
+                reconfigure(encoding="utf-8", errors="replace")
 
     # ---- shared processors run on every log event --------------------------
     shared_processors: list[structlog.types.Processor] = [

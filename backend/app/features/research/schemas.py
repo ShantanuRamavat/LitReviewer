@@ -10,7 +10,6 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-
 # ---------------------------------------------------------------------------
 # Request bodies
 # ---------------------------------------------------------------------------
@@ -89,8 +88,57 @@ class ReportResponse(BaseModel):
     quality_score: float | None = None
     citations: list[CitationResponse]
     created_at: datetime
+    citation_check: dict[str, Any] | None = None
+    usage: dict[str, Any] | None = None
 
     model_config = {"from_attributes": True}
+
+
+class AskRequest(BaseModel):
+    """A follow-up question about a report, or about everything in memory."""
+
+    question: str = Field(min_length=3, max_length=1000)
+    k: int = Field(default=6, ge=1, le=20, description="Passages to retrieve.")
+
+
+class AnswerSource(BaseModel):
+    number: int
+    source_url: str
+    title: str
+    doc_type: str
+    score: float
+    cited: bool
+    snippet: str
+
+
+class AnswerResponse(BaseModel):
+    question: str
+    answer: str
+    sources: list[AnswerSource]
+    model: str
+    prompt_version: str
+
+
+class MemoryHit(BaseModel):
+    text: str
+    source_url: str
+    title: str
+    doc_type: str
+    score: float
+    rerank_score: float | None = None
+
+
+class MemorySearchResponse(BaseModel):
+    query: str
+    mode: str
+    reranked: bool
+    hits: list[MemoryHit]
+
+
+class SessionUsageResponse(BaseModel):
+    session_id: uuid.UUID
+    status: str
+    metadata: dict[str, Any]
 
 
 class HistoryItemResponse(BaseModel):

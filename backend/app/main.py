@@ -25,9 +25,9 @@ Usage::
     uvicorn app.main:app --host 0.0.0.0 --port 8000
 """
 
-from contextlib import asynccontextmanager
 from collections.abc import AsyncGenerator
-from importlib.metadata import version, PackageNotFoundError
+from contextlib import asynccontextmanager
+from importlib.metadata import PackageNotFoundError, version
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -40,6 +40,8 @@ def _get_version() -> str:
         return version("litreview")
     except PackageNotFoundError:
         return "0.0.0"
+from datetime import UTC
+
 from app.core.logging import configure_logging, get_logger
 from app.core.middleware import RequestIDMiddleware, register_exception_handlers
 from app.db.postgres.engine import close_engine, init_engine
@@ -157,6 +159,22 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         )
         raise
 
+    # Step 6b — Reranker (cross-encoder for hybrid retrieval).  Soft failure:
+    # retrieval still works without it, just less precisely.
+    if settings.rerank_enabled:
+        try:
+            from app.rag.reranker import init_reranker  # noqa: PLC0415
+
+            await init_reranker(settings.reranker_model)
+            logger.info("Reranker ready.", model=settings.reranker_model)
+        except Exception as exc:
+            logger.warning("Reranker failed to load; continuing without it.", error=str(exc))
+            settings.rerank_enabled = False
+
+    from app.llm.registry import describe_routing  # noqa: PLC0415
+
+    logger.info("LLM routing by role.", routing=describe_routing(settings))
+
     # Step 7 — ResearchWorkflow (compiles LangGraph graphs; expensive once, reused per request).
     try:
         app.state.workflow = ResearchWorkflow()
@@ -169,10 +187,12 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # Any session left in "running" state from a previous process is now an orphan
     # (its background task is gone). Mark them failed so the frontend stops polling.
     try:
-        from datetime import datetime, timezone
-        from sqlalchemy import select, update
-        from app.db.postgres.engine import get_session_factory
+        from datetime import datetime
+
+        from sqlalchemy import select
+
         from app.db.models import ResearchSession
+        from app.db.postgres.engine import get_session_factory
 
         factory = get_session_factory()
         async with factory() as db:
@@ -183,7 +203,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             if orphans:
                 for s in orphans:
                     s.status = "failed"
-                    s.completed_at = datetime.now(timezone.utc)
+                    s.completed_at = datetime.now(UTC)
                 await db.commit()
                 logger.warning(
                     "Marked orphaned sessions as failed.",
@@ -200,6 +220,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # ---- shutdown begins here ----------------------------------------------
 
     logger.info("Shutting down LitReviewer API.")
+
+    from app.rag.memory import drain_background_tasks  # noqa: PLC0415
+
+    await drain_background_tasks()
 
     close_embedder()
     logger.info("Embedder closed.")

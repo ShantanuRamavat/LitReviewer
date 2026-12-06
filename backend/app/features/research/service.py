@@ -9,12 +9,11 @@ Responsibilities:
 
 from __future__ import annotations
 
-import asyncio
-import uuid
 import logging
-from datetime import datetime, timezone
+import uuid
+from datetime import UTC, datetime
 
-from sqlalchemy import select, func
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -75,7 +74,7 @@ async def run_workflow_background(
             )
             db_session = result.scalar_one()
             db_session.status = "failed"
-            db_session.completed_at = datetime.now(timezone.utc)
+            db_session.completed_at = datetime.now(UTC)
             db_session.metadata_ = {"error": error_msg}
             await db.commit()
             return
@@ -88,6 +87,8 @@ async def run_workflow_background(
             "synthesis": output.report.synthesis,
             "conclusion": output.report.conclusion,
         }
+        if output.citation_check is not None:
+            report_content["citation_check"] = output.citation_check
         if output.report.phd_annotations:
             a = output.report.phd_annotations
             report_content["phd_annotations"] = {
@@ -132,7 +133,9 @@ async def run_workflow_background(
                     "citation_count": len(output.citations),
                     "quality_score": output.quality_score,
                     "iterations_completed": output.iterations_completed,
+                    "usage": output.usage,
                 },
+                duration_ms=int(output.usage.get("wall_seconds", 0) * 1000),
             )
         )
 
@@ -141,7 +144,17 @@ async def run_workflow_background(
         )
         db_session = result.scalar_one()
         db_session.status = "complete"
-        db_session.completed_at = datetime.now(timezone.utc)
+        db_session.completed_at = datetime.now(UTC)
+        db_session.iteration = output.iterations_completed
+        db_session.metadata_ = {
+            "usage": output.usage,
+            "context_stats": output.context_stats,
+            "tool_trace": output.tool_trace,
+            "factcheck_stats": output.factcheck_stats,
+            "model_routing": output.model_routing,
+            "prompt_versions": output.prompt_versions,
+            "findings_used": output.findings_used,
+        }
 
         await db.commit()
         logger.info(
@@ -167,11 +180,11 @@ async def get_report(
     report_id: uuid.UUID,
     db: AsyncSession,
 ) -> Report | None:
-    """Load a report by ID, eager-loading its citations."""
+    """Load a report by ID, eager-loading its citations and session."""
     result = await db.execute(
         select(Report)
         .where(Report.id == report_id)
-        .options(selectinload(Report.citations))
+        .options(selectinload(Report.citations), selectinload(Report.session))
     )
     return result.scalar_one_or_none()
 
@@ -198,3 +211,26 @@ async def list_sessions(
     )
     sessions = list(rows_result.scalars())
     return sessions, total
+
+
+async def forget_report_memory(session_id: str) -> None:
+    """Remove a deleted session's report sections from the Qdrant knowledge base."""
+    from qdrant_client import models as qm  # noqa: PLC0415
+
+    from app.config import get_settings  # noqa: PLC0415
+    from app.db.qdrant.client import get_qdrant_client  # noqa: PLC0415
+
+    try:
+        await get_qdrant_client().delete(
+            collection_name=get_settings().qdrant_collection_name,
+            points_selector=qm.FilterSelector(
+                filter=qm.Filter(
+                    must=[
+                        qm.FieldCondition(key="session_id", match=qm.MatchValue(value=session_id)),
+                        qm.FieldCondition(key="doc_type", match=qm.MatchValue(value="report")),
+                    ]
+                )
+            ),
+        )
+    except Exception as exc:  # deletion of memory is best-effort
+        logger.warning("Could not delete report memory.", extra={"session_id": session_id, "error": str(exc)})
