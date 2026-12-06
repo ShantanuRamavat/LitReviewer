@@ -60,7 +60,9 @@ def init_qdrant_client(settings: Settings, *, location: str | None = None) -> No
 
     # location=":memory:" gives an in-process Qdrant (used by offline evals/tests).
     _client = (
-        AsyncQdrantClient(location=location) if location else AsyncQdrantClient(url=settings.qdrant_url)
+        AsyncQdrantClient(location=location, timeout=int(settings.qdrant_timeout_seconds))
+        if location
+        else AsyncQdrantClient(url=settings.qdrant_url, timeout=int(settings.qdrant_timeout_seconds))
     )
     logger.info("Qdrant async client initialised.", extra={"url": location or settings.qdrant_url})
 

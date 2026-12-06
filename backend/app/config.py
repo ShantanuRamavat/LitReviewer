@@ -172,6 +172,15 @@ class Settings(BaseSettings):
         default="http://localhost:6333",
         description="Qdrant REST API base URL.",
     )
+    qdrant_timeout_seconds: float = Field(
+        default=30.0,
+        gt=0.0,
+        description=(
+            "HTTP timeout for Qdrant requests. The client library defaults to 5s, which a "
+            "cold sparse index or a hybrid query with a large prefetch can exceed — the "
+            "server completes the query and the client has already given up."
+        ),
+    )
     qdrant_collection_name: str = Field(
         default="litreviewer_kb",
         description=(

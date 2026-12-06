@@ -105,3 +105,35 @@ def test_dataset_is_well_formed() -> None:
         assert q["question"].endswith("?")
         assert q["answer_aliases"] and all(a.strip() for a in q["answer_aliases"])
         assert q["domain"]
+
+
+# ---- Qdrant client construction --------------------------------------------
+
+
+def test_client_is_built_with_the_configured_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A 5s default (the library's) is too tight for a cold sparse index.
+
+    Regression test: a hybrid query that the server completed in 5.6s was lost
+    because the client had already given up.
+    """
+    import app.db.qdrant.client as qdrant_client_module
+    from app.config import get_settings
+
+    captured: dict[str, object] = {}
+
+    class _FakeClient:
+        def __init__(self, **kwargs: object) -> None:
+            captured.update(kwargs)
+
+    monkeypatch.setenv("QDRANT_TIMEOUT_SECONDS", "42")
+    get_settings.cache_clear()
+    monkeypatch.setattr(qdrant_client_module, "AsyncQdrantClient", _FakeClient)
+    monkeypatch.setattr(qdrant_client_module, "_client", None)
+
+    qdrant_client_module.init_qdrant_client(get_settings())
+    assert captured["timeout"] == 42
+    monkeypatch.setattr(qdrant_client_module, "_client", None)
+
+
+def test_timeout_default_is_well_above_the_library_default(settings) -> None:
+    assert settings.qdrant_timeout_seconds >= 15
