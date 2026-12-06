@@ -347,6 +347,7 @@ async def run_retrieval_eval(
     rebuild: bool = False,
     collection: str = EVAL_COLLECTION,
     configurations: list[tuple[str, str, bool]] | None = None,
+    corpus_mode: str = "topics",
 ) -> dict[str, Any]:
     """Build (or reuse) the corpus and measure every retrieval configuration."""
     settings = get_settings()
@@ -357,6 +358,7 @@ async def run_retrieval_eval(
         collection=collection,
         corpus_file=corpus_file,
         rebuild=rebuild,
+        mode=corpus_mode,
     )
 
     # Pre-embed every question before measuring anything. Query embeddings are
