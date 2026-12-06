@@ -7,13 +7,20 @@ The entry point is ``ingest_documents()``.  For each document it:
 3. Checks Qdrant for existing points (deduplication).
 4. Upserts only new chunks.
 
+Vectors
+-------
+Each point carries two named vectors: ``dense`` (bge embedding) and ``bm25``
+(sparse term weights, see ``app.rag.sparse``) so the retriever can run
+hybrid search.
+
 Deduplication
 -------------
-Each Qdrant point gets a deterministic UUID derived from MD5(session_id +
-source_url + chunk_index).  Before upserting, a scroll query checks whether
-those IDs already exist.  Documents whose every chunk is already present are
-marked ``skipped=True`` and their vectors are not re-computed.  This makes
-repeated ingestion calls for the same session idempotent.
+Each Qdrant point gets a deterministic UUID.  For shared memory (``doc_type``
+"web" / "report") the ID is content-addressed — MD5(doc_type + source_url +
+chunk text) — so the same source fetched by two sessions is stored once.
+User uploads stay session-scoped — MD5(session_id + source_url + index).
+Before upserting, existing IDs are looked up and skipped, so repeated
+ingestion is idempotent and costs no embedding time.
 
 Batching
 --------
@@ -25,20 +32,21 @@ sentence-transformers side and keeps Qdrant RPC sizes reasonable.
 import hashlib
 import logging
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from qdrant_client import models as qdrant_models
 
 from app.config import Settings, get_settings
-from app.db.qdrant.client import get_qdrant_client
+from app.db.qdrant.client import DENSE_VECTOR, SPARSE_VECTOR, get_qdrant_client
 from app.rag.chunker import Chunker
 from app.rag.embedder import Embedder, get_embedder
 from app.rag.schemas import (
     DocumentChunk,
     DocumentInput,
-    IngestionSummary,
     IngestedDocument,
+    IngestionSummary,
 )
+from app.rag.sparse import encode_document
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +61,7 @@ async def ingest_documents(
     session_id: str,
     *,
     settings: Settings | None = None,
+    collection_name: str | None = None,
 ) -> IngestionSummary:
     """Chunk, embed, and store a batch of documents in Qdrant.
 
@@ -66,6 +75,7 @@ async def ingest_documents(
     """
     if settings is None:
         settings = get_settings()
+    collection = collection_name or settings.qdrant_collection_name
 
     chunker = Chunker(
         chunk_size=settings.rag_chunk_size,
@@ -82,7 +92,7 @@ async def ingest_documents(
 
     for doc in documents:
         try:
-            result = await _ingest_one(doc, session_id, chunker, settings)
+            result = await _ingest_one(doc, session_id, chunker, settings, collection)
             if result.skipped:
                 skipped += 1
             else:
@@ -128,6 +138,7 @@ async def _ingest_one(
     session_id: str,
     chunker: Chunker,
     settings: Settings,
+    collection: str,
 ) -> IngestedDocument:
     """Ingest a single document.  Returns an ``IngestedDocument`` summary."""
     chunks = chunker.split(document, session_id)
@@ -145,10 +156,10 @@ async def _ingest_one(
         )
 
     # Compute deterministic point IDs before hitting Qdrant.
-    point_ids = [_make_point_id(chunk) for chunk in chunks]
+    point_ids = [_make_point_id(chunk, document.doc_type) for chunk in chunks]
 
     # Deduplication: check which IDs already exist.
-    new_chunks, new_ids = await _filter_existing(chunks, point_ids)
+    new_chunks, new_ids = await _filter_existing(chunks, point_ids, collection)
 
     if not new_chunks:
         logger.debug(
@@ -171,30 +182,33 @@ async def _ingest_one(
     )
 
     # Build Qdrant PointStruct list.
-    now = datetime.now(timezone.utc).isoformat()
+    now = datetime.now(UTC).isoformat()
     # Merge optional document metadata into every point payload so it is
     # filterable and returnable at retrieval time.
     metadata_payload = document.metadata.to_payload_dict() if document.metadata else {}
     points = [
         qdrant_models.PointStruct(
             id=point_id,
-            vector=vector,
+            vector={DENSE_VECTOR: vector, SPARSE_VECTOR: encode_document(_bm25_text(document, chunk))},
             payload={
                 "text": chunk.text,
                 "source_url": chunk.source_url,
                 "session_id": chunk.session_id,
                 "chunk_index": chunk.chunk_index,
                 "ingested_at": now,
+                "doc_type": document.doc_type,
+                "title": document.title,
+                **document.extra_payload,
                 **metadata_payload,
             },
         )
-        for point_id, vector, chunk in zip(new_ids, vectors, new_chunks)
+        for point_id, vector, chunk in zip(new_ids, vectors, new_chunks, strict=True)
     ]
 
     # Upsert to Qdrant.
     client = get_qdrant_client()
     await client.upsert(
-        collection_name=settings.qdrant_collection_name,
+        collection_name=collection,
         points=points,
         wait=True,
     )
@@ -218,10 +232,10 @@ async def _ingest_one(
 async def _filter_existing(
     chunks: list[DocumentChunk],
     point_ids: list[str],
+    collection_name: str,
 ) -> tuple[list[DocumentChunk], list[str]]:
     """Return only chunks whose Qdrant point IDs do not yet exist."""
     client = get_qdrant_client()
-    collection_name = get_settings().qdrant_collection_name
 
     # retrieve() returns only the points that exist.
     existing = await client.retrieve(
@@ -234,7 +248,7 @@ async def _filter_existing(
 
     new_chunks = []
     new_ids = []
-    for chunk, pid in zip(chunks, point_ids):
+    for chunk, pid in zip(chunks, point_ids, strict=True):
         if pid not in existing_ids:
             new_chunks.append(chunk)
             new_ids.append(pid)
@@ -257,13 +271,20 @@ async def _embed_in_batches(
     return all_vectors
 
 
-def _make_point_id(chunk: DocumentChunk) -> str:
+def _bm25_text(document: DocumentInput, chunk: DocumentChunk) -> str:
+    """Text indexed by BM25: the chunk plus its title (titles carry key terms)."""
+    return f"{document.title}\n{chunk.text}" if document.title else chunk.text
+
+
+def _make_point_id(chunk: DocumentChunk, doc_type: str = "upload") -> str:
     """Derive a deterministic UUID from a chunk's natural key.
 
-    Using a deterministic ID means re-ingesting the same chunk overwrites the
-    existing point rather than creating a duplicate.  The key is:
-    ``session_id:source_url:chunk_index``.
+    - uploads: ``session_id:source_url:chunk_index`` (private to a session)
+    - web / report memory: ``doc_type:source_url:chunk_text`` (global, content-addressed)
     """
-    raw = f"{chunk.session_id}:{chunk.source_url}:{chunk.chunk_index}"
+    if doc_type == "upload":
+        raw = f"{chunk.session_id}:{chunk.source_url}:{chunk.chunk_index}"
+    else:
+        raw = f"{doc_type}:{chunk.source_url}:{chunk.text}"
     digest = hashlib.md5(raw.encode()).hexdigest()
     return str(uuid.UUID(digest))

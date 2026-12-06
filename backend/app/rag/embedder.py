@@ -30,7 +30,8 @@ from functools import partial
 
 from sentence_transformers import SentenceTransformer
 
-from app.config import Settings
+from app.cache import cache_get, cache_set, decode_vector, encode_vector, make_key
+from app.config import Settings, get_settings
 
 logger = logging.getLogger(__name__)
 
@@ -138,21 +139,42 @@ class Embedder:
     # -------------------------------------------------------------------------
 
     async def embed_documents(self, texts: list[str]) -> list[list[float]]:
-        """Embed a batch of document texts.
+        """Embed a batch of document texts (cached per text).
 
         Documents are encoded WITHOUT any prefix — BGE asymmetric retrieval.
         Normalised L2 embeddings are returned so cosine similarity equals
-        dot product.
-
-        Args:
-            texts: Plain document texts.  Must be non-empty.
-
-        Returns:
-            List of 1024-dimensional float vectors, one per input text.
+        dot product.  Previously-seen texts are served from the cache, so
+        re-ingesting the same source costs no model time.
         """
         if not texts:
             return []
 
+        keys = [make_key("emb", self._model_name, "doc", t) for t in texts]
+        vectors: list[list[float] | None] = []
+        for key in keys:
+            cached = await cache_get(key)
+            vectors.append(decode_vector(cached) if cached is not None else None)
+
+        missing = [i for i, v in enumerate(vectors) if v is None]
+        if missing:
+            computed = await self._encode([texts[i] for i in missing])
+            ttl = get_settings().cache_embedding_ttl_seconds
+            for i, vec in zip(missing, computed, strict=True):
+                vectors[i] = vec
+                await cache_set(keys[i], encode_vector(vec), ttl)
+        return [v for v in vectors if v is not None]
+
+    async def embed_query(self, query: str) -> list[float]:
+        """Embed a single retrieval query (BGE instruction prefix added, cached)."""
+        key = make_key("emb", self._model_name, "query", query)
+        cached = await cache_get(key)
+        if cached is not None:
+            return decode_vector(cached)
+        vector = (await self._encode([_QUERY_PREFIX + query]))[0]
+        await cache_set(key, encode_vector(vector), get_settings().cache_embedding_ttl_seconds)
+        return vector
+
+    async def _encode(self, texts: list[str]) -> list[list[float]]:
         loop = asyncio.get_running_loop()
         vectors = await loop.run_in_executor(
             None,
@@ -165,32 +187,6 @@ class Embedder:
             ),
         )
         return [v.tolist() for v in vectors]
-
-    async def embed_query(self, query: str) -> list[float]:
-        """Embed a single retrieval query.
-
-        The BGE instruction prefix is automatically prepended.  The result is
-        compatible with the document vectors for cosine similarity search.
-
-        Args:
-            query: Natural-language query string.
-
-        Returns:
-            A single 1024-dimensional float vector.
-        """
-        prefixed = _QUERY_PREFIX + query
-        loop = asyncio.get_running_loop()
-        vectors = await loop.run_in_executor(
-            None,
-            partial(
-                self._model.encode,
-                [prefixed],
-                batch_size=1,
-                normalize_embeddings=True,
-                show_progress_bar=False,
-            ),
-        )
-        return vectors[0].tolist()
 
     # -------------------------------------------------------------------------
     # Properties

@@ -53,11 +53,18 @@ class DocumentInput:
             Used as a stable key for deduplication across ingestion runs.
         metadata: Optional file metadata included in the Qdrant payload.
             Pass ``None`` for documents sourced from web search.
+        doc_type: ``"upload"`` (user file, session-scoped), ``"web"`` (fetched
+            source, shared memory) or ``"report"`` (finished report section).
+        title: Optional human-readable title stored in the payload.
+        extra_payload: Additional payload keys (e.g. the search query).
     """
 
     text: str
     source_url: str
     metadata: DocumentMetadata | None = None
+    doc_type: str = "upload"  # "upload" | "web" | "report"
+    title: str = ""
+    extra_payload: dict[str, object] = field(default_factory=dict)
 
 
 @dataclass
@@ -98,18 +105,27 @@ class IngestedDocument:
 
 @dataclass
 class RetrievalQuery:
-    """Input to the vector retriever.
+    """Input to the retriever.
 
     Attributes:
         text: Natural-language query string.
         session_id: When set, restricts results to chunks from this session.
-            Pass an empty string to search across all sessions.
+            Pass an empty string to search the whole knowledge base (memory).
         k: Maximum number of results to return.  Defaults to 8.
+        doc_types: Restrict to these payload ``doc_type`` values.
+        source_urls: Restrict to these source URLs (OR-ed with ``session_id``
+            when both are given — used by report follow-up questions).
+        mode: Override ``settings.retrieval_mode`` (dense | sparse | hybrid).
+        rerank: Override ``settings.rerank_enabled``.
     """
 
     text: str
-    session_id: str
+    session_id: str = ""
     k: int = 8
+    doc_types: list[str] | None = None
+    source_urls: list[str] | None = None
+    mode: str | None = None
+    rerank: bool | None = None
 
 
 @dataclass
@@ -119,7 +135,8 @@ class RetrievalResult:
     Attributes:
         text: The chunk text, ready for injection into an agent prompt.
         source_url: URL of the document the chunk came from.
-        score: Cosine similarity score in [0, 1].  Higher is more relevant.
+        score: Final ranking score — the reranker probability when reranking
+            ran, otherwise the retrieval (RRF / cosine / BM25) score.
         chunk_index: Position of this chunk within its source document.
         session_id: Session the chunk belongs to.
     """
@@ -129,6 +146,11 @@ class RetrievalResult:
     score: float
     chunk_index: int
     session_id: str
+    doc_type: str = ""
+    title: str = ""
+    point_id: str = ""
+    retrieval_score: float = 0.0  # fused / dense / bm25 score before reranking
+    rerank_score: float | None = None  # cross-encoder probability, if reranked
 
 
 @dataclass

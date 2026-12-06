@@ -48,7 +48,10 @@ async def ainvoke_with_retry(model: Any, messages: Any, *, max_attempts: int = 6
             return await model.ainvoke(messages)
         except Exception as exc:
             err = str(exc)
-            is_rate_limit = "rate_limit_exceeded" in err or "RESOURCE_EXHAUSTED" in err
+            is_rate_limit = any(
+                marker in err
+                for marker in ("rate_limit_exceeded", "rate_limit_error", "RESOURCE_EXHAUSTED")
+            )
             if not is_rate_limit or attempt == max_attempts - 1:
                 raise
 
@@ -70,6 +73,25 @@ async def ainvoke_with_retry(model: Any, messages: Any, *, max_attempts: int = 6
             )
             await asyncio.sleep(wait)
     raise RuntimeError("unreachable")  # pragma: no cover
+
+
+def message_text(message: Any) -> str:
+    """Plain text of a chat-model response across providers.
+
+    Some providers (Gemini, Anthropic with tools) return ``content`` as a list
+    of typed blocks rather than a string.
+    """
+    content = getattr(message, "content", message)
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = [
+            block.get("text", "") if isinstance(block, dict) else str(block)
+            for block in content
+            if not isinstance(block, dict) or block.get("type", "text") == "text"
+        ]
+        return "".join(parts)
+    return str(content)
 
 
 class BaseAgent(ABC):

@@ -1,30 +1,45 @@
 """
-Vector similarity retriever backed by Qdrant.
+Hybrid retriever backed by Qdrant: BM25 + dense vectors, fused with RRF, then
+reranked by a cross-encoder.
 
-``retrieve()`` is the single entry point used by agents.  It:
-1. Embeds the query with the BGE query prefix via ``Embedder.embed_query()``.
-2. Performs cosine-similarity search against the ``research_docs`` collection.
-3. Optionally filters results to a specific research session.
-4. Returns ranked ``RetrievalResult`` objects ready for prompt injection.
+Pipeline for one query
+----------------------
+1. Encode the query twice: dense (bge, with the BGE query prefix, cached) and
+   sparse (BM25 term weights, ``app.rag.sparse``).
+2. Ask Qdrant for ``retrieval_prefetch_k`` candidates from each index and fuse
+   the two ranked lists with Reciprocal Rank Fusion (server-side, one call).
+   ``mode="dense"`` / ``"sparse"`` skip fusion — used by the eval to measure
+   each retriever on its own.
+3. Optionally rerank the fused candidates with a cross-encoder and keep the
+   top ``k``.
 
-Session scoping
----------------
-When ``query.session_id`` is non-empty, a Qdrant filter is applied so only
-chunks tagged with that session are returned.  This prevents cross-session
-contamination when multiple research sessions are running concurrently.
+Why hybrid: dense vectors catch paraphrases ("heart attack" ≈ "myocardial
+infarction"); BM25 catches exact rare tokens that embeddings blur (model
+names, acronyms, gene names, numbers).  RRF needs no score calibration
+between the two.  The reranker then fixes ordering within the candidate set.
 
-Passing an empty ``session_id`` searches across all sessions — useful for
-cross-session exploratory queries (future feature).
+Scoping
+-------
+- ``session_id`` set   → only that session's chunks.
+- ``source_urls`` set  → only those sources (OR-ed with session_id).
+- ``doc_types`` set    → only those payload doc_types.
+- nothing set          → the whole knowledge base (cross-session memory).
 """
 
+from __future__ import annotations
+
 import logging
+import time
 
 from qdrant_client import models as qdrant_models
 
 from app.config import Settings, get_settings
-from app.db.qdrant.client import get_qdrant_client
+from app.db.qdrant.client import DENSE_VECTOR, SPARSE_VECTOR, get_qdrant_client
+from app.observability.usage import record_tool
 from app.rag.embedder import get_embedder
+from app.rag.reranker import get_reranker
 from app.rag.schemas import RetrievalQuery, RetrievalResult
+from app.rag.sparse import encode_query
 
 logger = logging.getLogger(__name__)
 
@@ -33,49 +48,94 @@ async def retrieve(
     query: RetrievalQuery,
     *,
     settings: Settings | None = None,
+    collection_name: str | None = None,
 ) -> list[RetrievalResult]:
-    """Search Qdrant for chunks relevant to ``query``.
+    """Search the knowledge base for chunks relevant to ``query``.
 
-    Args:
-        query: Retrieval parameters including query text, session scope, and k.
-        settings: Application settings; defaults to the cached singleton.
-
-    Returns:
-        Up to ``query.k`` ``RetrievalResult`` objects sorted by descending
-        cosine similarity score.  May be fewer than ``k`` if the collection
-        contains fewer matching points.
+    Returns up to ``query.k`` results, best first.  ``score`` is the reranker
+    probability when reranking ran, else the retrieval score.
     """
-    if settings is None:
-        settings = get_settings()
+    settings = settings or get_settings()
+    collection = collection_name or settings.qdrant_collection_name
+    mode = (query.mode or settings.retrieval_mode).lower()
+    rerank = settings.rerank_enabled if query.rerank is None else query.rerank
+    # Fetch a wider candidate pool when reranking so the cross-encoder has room to reorder.
+    limit = max(query.k, settings.retrieval_prefetch_k) if rerank else query.k
 
-    embedder = get_embedder()
-    query_vector = await embedder.embed_query(query.text)
-
-    search_filter = _build_filter(query.session_id)
-
+    start = time.monotonic()
+    query_filter = _build_filter(query)
     client = get_qdrant_client()
-    hits = await client.search(
-        collection_name=settings.qdrant_collection_name,
-        query_vector=query_vector,
-        query_filter=search_filter,
-        limit=query.k,
-        with_payload=True,
-        score_threshold=None,
-    )
 
-    results = [_hit_to_result(hit) for hit in hits]
+    if mode == "sparse":
+        response = await client.query_points(
+            collection_name=collection,
+            query=encode_query(query.text),
+            using=SPARSE_VECTOR,
+            query_filter=query_filter,
+            limit=limit,
+            with_payload=True,
+        )
+    else:
+        dense = await get_embedder().embed_query(query.text)
+        if mode == "dense":
+            response = await client.query_points(
+                collection_name=collection,
+                query=dense,
+                using=DENSE_VECTOR,
+                query_filter=query_filter,
+                limit=limit,
+                with_payload=True,
+            )
+        else:  # hybrid
+            prefetch_k = max(limit, settings.retrieval_prefetch_k)
+            response = await client.query_points(
+                collection_name=collection,
+                prefetch=[
+                    # The filter is set on each prefetch: fusion only re-ranks what
+                    # the prefetches return, so scoping must happen there.
+                    qdrant_models.Prefetch(
+                        query=dense, using=DENSE_VECTOR, filter=query_filter, limit=prefetch_k
+                    ),
+                    qdrant_models.Prefetch(
+                        query=encode_query(query.text), using=SPARSE_VECTOR,
+                        filter=query_filter, limit=prefetch_k,
+                    ),
+                ],
+                query=qdrant_models.FusionQuery(fusion=qdrant_models.Fusion.RRF),
+                query_filter=query_filter,
+                limit=limit,
+                with_payload=True,
+            )
 
-    logger.debug(
-        "Retrieval complete.",
-        extra={
-            "query_length": len(query.text),
-            "session_id": query.session_id or "global",
-            "k": query.k,
-            "returned": len(results),
-        },
-    )
+    results = [_point_to_result(p) for p in response.points]
+    record_tool(f"retrieve_{mode}", latency_s=time.monotonic() - start)
 
-    return results
+    if rerank and results:
+        results = await _rerank(query.text, results)
+
+    return results[: query.k]
+
+
+async def _rerank(text: str, results: list[RetrievalResult]) -> list[RetrievalResult]:
+    """Rerank in place; on failure keep the fused order rather than losing the results.
+
+    A missing or broken reranker model must not take retrieval down with it.
+    ``rerank_score`` stays ``None`` in that case, which is also what the memory
+    layer checks before claiming a query is already covered.
+    """
+    start = time.monotonic()
+    try:
+        reranker = await get_reranker()
+        scores = await reranker.score(text, [r.text for r in results])
+    except Exception as exc:
+        logger.warning("Reranking unavailable; returning fused order. error=%s", exc)
+        return results
+
+    for r, s in zip(results, scores, strict=True):
+        r.rerank_score = s
+        r.score = s
+    record_tool("rerank", latency_s=time.monotonic() - start)
+    return sorted(results, key=lambda r: r.score, reverse=True)
 
 
 # ---------------------------------------------------------------------------
@@ -83,28 +143,46 @@ async def retrieve(
 # ---------------------------------------------------------------------------
 
 
-def _build_filter(session_id: str) -> qdrant_models.Filter | None:
-    """Build a Qdrant filter for session scoping, or return None for global."""
-    if not session_id:
-        return None
+def _build_filter(query: RetrievalQuery) -> qdrant_models.Filter | None:
+    must: list[qdrant_models.Condition] = []
+    scope: list[qdrant_models.Condition] = []
 
-    return qdrant_models.Filter(
-        must=[
+    if query.session_id:
+        scope.append(
             qdrant_models.FieldCondition(
-                key="session_id",
-                match=qdrant_models.MatchValue(value=session_id),
+                key="session_id", match=qdrant_models.MatchValue(value=query.session_id)
             )
-        ]
-    )
+        )
+    if query.source_urls:
+        scope.append(
+            qdrant_models.FieldCondition(
+                key="source_url", match=qdrant_models.MatchAny(any=list(query.source_urls))
+            )
+        )
+    if len(scope) == 1:
+        must.append(scope[0])
+    elif scope:
+        must.append(qdrant_models.Filter(should=scope))
+
+    if query.doc_types:
+        must.append(
+            qdrant_models.FieldCondition(
+                key="doc_type", match=qdrant_models.MatchAny(any=list(query.doc_types))
+            )
+        )
+    return qdrant_models.Filter(must=must) if must else None
 
 
-def _hit_to_result(hit: qdrant_models.ScoredPoint) -> RetrievalResult:
-    """Convert a Qdrant ``ScoredPoint`` to a ``RetrievalResult``."""
-    payload = hit.payload or {}
+def _point_to_result(point: qdrant_models.ScoredPoint) -> RetrievalResult:
+    payload = point.payload or {}
     return RetrievalResult(
         text=str(payload.get("text", "")),
         source_url=str(payload.get("source_url", "")),
-        score=float(hit.score),
+        score=float(point.score),
         chunk_index=int(payload.get("chunk_index", 0)),
         session_id=str(payload.get("session_id", "")),
+        doc_type=str(payload.get("doc_type", "")),
+        title=str(payload.get("title", "")),
+        point_id=str(point.id),
+        retrieval_score=float(point.score),
     )
