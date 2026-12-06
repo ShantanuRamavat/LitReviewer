@@ -111,9 +111,10 @@ async def _run(args: argparse.Namespace) -> int:
                 limit=args.queries,
                 corpus_file=corpus_file,
                 rebuild=args.rebuild,
+                corpus_mode=args.corpus_mode,
             )
         write_json(report, output)
-        print("\n" + retrieval.format_table(report))
+        safe_print("\n" + retrieval.format_table(report))
 
     elif args.suite == "models":
         from eval import models as models_eval  # noqa: PLC0415
@@ -133,7 +134,7 @@ async def _run(args: argparse.Namespace) -> int:
                 tolerance=args.tolerance,
                 output_path=output,
             )
-        print("\n" + models_eval.format_table(report))
+        safe_print("\n" + models_eval.format_table(report))
 
     elif args.suite == "guardrails":
         from eval import guardrails  # noqa: PLC0415
@@ -146,7 +147,7 @@ async def _run(args: argparse.Namespace) -> int:
                 injection=not args.no_injection,
                 output_path=output,
             )
-        print("\n" + guardrails.format_table(report))
+        safe_print("\n" + guardrails.format_table(report))
 
     elif args.suite in ("prompts", "context"):
         from eval import prompts_eval  # noqa: PLC0415
@@ -162,7 +163,7 @@ async def _run(args: argparse.Namespace) -> int:
                 report = await prompts_eval.run_context_eval(
                     methods=methods, limit=args.queries, mode=args.mode, output_path=output
                 )
-        print("\n" + prompts_eval.format_table(report))
+        safe_print("\n" + prompts_eval.format_table(report))
 
     elif args.suite == "cost":
         from eval import cost as cost_eval  # noqa: PLC0415
@@ -171,7 +172,7 @@ async def _run(args: argparse.Namespace) -> int:
             report = await cost_eval.run_cost_eval(
                 limit=args.queries, mode=args.mode, judge=not args.no_judge, output_path=output
             )
-        print("\n" + cost_eval.format_table(report))
+        safe_print("\n" + cost_eval.format_table(report))
 
     elif args.suite == "iterations":
         from eval.iterations import run_cli  # noqa: PLC0415
@@ -179,7 +180,7 @@ async def _run(args: argparse.Namespace) -> int:
         args.output = output
         return await run_cli(args)
 
-    print(f"\nFull results written to: {output}")
+    safe_print(f"\nFull results written to: {output}")
     return 0
 
 
@@ -226,6 +227,16 @@ def main() -> None:
         default=None,
         metavar="PATH",
         help="JSONL corpus to ingest instead of searching the web (offline).",
+    )
+    retrieval.add_argument(
+        "--corpus-mode",
+        default="topics",
+        choices=["topics", "questions"],
+        help=(
+            "'topics' (default) searches each question's topic and adds distractors, so recall "
+            "can discriminate between retrievers; 'questions' searches the questions themselves, "
+            "which saturates recall@5 near 1.0 and is only a smoke test."
+        ),
     )
 
     models = subparsers.add_parser("models", help="Compare models by quality, cost and latency.")
