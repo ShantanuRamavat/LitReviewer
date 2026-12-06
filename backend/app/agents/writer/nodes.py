@@ -27,29 +27,16 @@ import logging
 from typing import Any
 
 from app.agents.base import ainvoke_with_retry
-from app.agents.writer.prompts import (
-    BODY_SECTION_GENERAL_SYSTEM_PROMPT,
-    BODY_SECTION_PHD_SYSTEM_PROMPT,
-    CONCLUSION_GENERAL_SYSTEM_PROMPT,
-    CONCLUSION_PHD_SYSTEM_PROMPT,
-    INTRO_GENERAL_SYSTEM_PROMPT,
-    INTRO_PHD_SYSTEM_PROMPT,
-    OUTLINER_PHD_SYSTEM_PROMPT,
-    OUTLINER_SYSTEM_PROMPT,
-    PHD_ANNOTATIONS_SYSTEM_PROMPT,
-    SYNTHESIS_GENERAL_SYSTEM_PROMPT,
-    SYNTHESIS_PHD_SYSTEM_PROMPT,
-)
 from app.agents.writer.schemas import (
     BodySection,
     PhDAnnotations,
     ProseSection,
     Report,
-    ReportCitation,
     ReportOutline,
     WriterAgentState,
 )
 from app.llm import get_model_for_agent
+from app.prompts import get_prompt
 
 logger = logging.getLogger(__name__)
 
@@ -75,7 +62,7 @@ async def outline_node(state: WriterAgentState) -> dict[str, Any]:
         return {"citation_map": citation_map, "status": "failed", "error": "No findings provided to WriterAgent."}
 
     findings_text = _format_findings_for_prompt(findings, citation_map)
-    system_prompt = OUTLINER_PHD_SYSTEM_PROMPT if mode == "phd" else OUTLINER_SYSTEM_PROMPT
+    system_prompt = get_prompt("writer/outliner_phd").text if mode == "phd" else get_prompt("writer/outliner").text
 
     try:
         model = get_model_for_agent("writer").with_structured_output(ReportOutline)
@@ -138,10 +125,10 @@ async def write_node(state: WriterAgentState) -> dict[str, Any]:
     citation_list_text = _format_citation_list(citation_map)
     outline_text = _format_outline_for_prompt(outline)
 
-    intro_prompt = INTRO_PHD_SYSTEM_PROMPT if mode == "phd" else INTRO_GENERAL_SYSTEM_PROMPT
-    body_prompt = BODY_SECTION_PHD_SYSTEM_PROMPT if mode == "phd" else BODY_SECTION_GENERAL_SYSTEM_PROMPT
-    synthesis_prompt = SYNTHESIS_PHD_SYSTEM_PROMPT if mode == "phd" else SYNTHESIS_GENERAL_SYSTEM_PROMPT
-    conclusion_prompt = CONCLUSION_PHD_SYSTEM_PROMPT if mode == "phd" else CONCLUSION_GENERAL_SYSTEM_PROMPT
+    intro_prompt = get_prompt("writer/intro_phd").text if mode == "phd" else get_prompt("writer/intro").text
+    body_prompt = get_prompt("writer/body_section_phd").text if mode == "phd" else get_prompt("writer/body_section").text
+    synthesis_prompt = get_prompt("writer/synthesis_phd").text if mode == "phd" else get_prompt("writer/synthesis").text
+    conclusion_prompt = get_prompt("writer/conclusion_phd").text if mode == "phd" else get_prompt("writer/conclusion").text
 
     try:
         # ------------------------------------------------------------------
@@ -293,7 +280,7 @@ async def write_node(state: WriterAgentState) -> dict[str, Any]:
             phd_annotations = await ainvoke_with_retry(
                 phd_model,
                 [
-                    {"role": "system", "content": PHD_ANNOTATIONS_SYSTEM_PROMPT},
+                    {"role": "system", "content": get_prompt("writer/phd_annotations").text},
                     {
                         "role": "human",
                         "content": (

@@ -89,6 +89,7 @@ class CriticAgent(BaseAgent):
             "session_id": session_id,
             "iteration": iteration,
             "verified_findings": verified_findings,
+            "prior_summary": str(kwargs.get("prior_summary") or ""),
             "critique": None,
             "status": "critiquing",
             "error": None,

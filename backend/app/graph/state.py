@@ -12,62 +12,22 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing_extensions import TypedDict
 
 from app.agents.writer.schemas import Report, ReportCitation
 
 
-# ---------------------------------------------------------------------------
-# LangGraph state
-# ---------------------------------------------------------------------------
-
-
 class ResearchWorkflowState(TypedDict):
     """Mutable state shared across all orchestration-graph nodes.
 
-    Fields
-    ------
-    query : str
-        Original user research question.
-    session_id : str
-        Research session UUID used to scope Qdrant queries and DB records.
-    iteration : int
-        Current research loop counter (0-indexed).  Incremented each time the
-        Critic routes back to ResearchAgent.  Max controlled by settings.
-    critique_suggestions : list[str]
-        Search-query suggestions from the last CriticAgent run.  Passed to
-        ResearchAgent on loop iterations to focus on identified gaps.
-
-    findings : list[dict[str, Any]]
-        Serialised Finding objects produced by ResearchAgent (current iteration).
-    queries_executed : list[str]
-        Search queries run by ResearchAgent in the current iteration.
-    total_rag_results : int
-        Qdrant chunks retrieved across all research queries.
-    total_web_results : int
-        Tavily pages retrieved across all research queries.
-
-    verified_findings : list[dict[str, Any]]
-        Findings annotated by FactCheckerAgent (verified, confidence, note).
-    quality_score : float
-        Overall quality score assigned by CriticAgent (0–1).
-    critique : dict[str, Any] | None
-        Full serialised CritiqueOutput from the last CriticAgent run.
-
-    report : dict[str, Any] | None
-        Serialised Report object produced by WriterAgent.
-    citations : list[dict[str, Any]]
-        Serialised ReportCitation list assembled by WriterAgent.
-
-    status : str
-        Current workflow phase.  Set to ``"failed"`` to short-circuit to END.
-    error : str | None
-        Human-readable error message when status == "failed".
-    started_at : str
-        ISO-8601 timestamp of workflow entry.
-    completed_at : str | None
-        ISO-8601 timestamp set when the graph reaches END successfully.
+    Iteration bookkeeping
+    ---------------------
+    findings / verified_findings hold the *current* iteration only.
+    all_findings accumulates verified findings across iterations (deduplicated)
+    and is what the writer receives.  prior_summary is the compressed form of
+    earlier iterations' findings that the critic and planner see instead of
+    the raw text (see ``app.context.compression``).
     """
 
     query: str
@@ -76,14 +36,22 @@ class ResearchWorkflowState(TypedDict):
     iteration: int
     critique_suggestions: list[str]
 
-    # Research outputs (reset each iteration)
+    # Research outputs (current iteration)
     findings: list[dict[str, Any]]
     queries_executed: list[str]
     total_rag_results: int
     total_web_results: int
 
-    # FactChecker outputs
+    # Accumulated across iterations
+    all_findings: list[dict[str, Any]]
+    sources: dict[str, str]
+    tool_trace: list[dict[str, Any]]
+    prior_summary: str
+    context_stats: list[dict[str, Any]]
+
+    # FactChecker outputs (current iteration)
     verified_findings: list[dict[str, Any]]
+    factcheck_stats: dict[str, int]
 
     # Critic outputs
     quality_score: float
@@ -93,18 +61,16 @@ class ResearchWorkflowState(TypedDict):
     report: dict[str, Any] | None
     citations: list[dict[str, Any]]
 
+    # Citation guardrail
+    citation_check: dict[str, Any] | None
+
     # Control
     status: Literal[
-        "researching", "fact_checking", "critiquing", "writing", "complete", "failed"
+        "researching", "fact_checking", "critiquing", "writing", "checking", "complete", "failed"
     ]  # "writing" is also used as a skip-to-write signal from the research fallback
     error: str | None
     started_at: str
     completed_at: str | None
-
-
-# ---------------------------------------------------------------------------
-# Final workflow output
-# ---------------------------------------------------------------------------
 
 
 class WorkflowOutput(BaseModel):
@@ -121,3 +87,13 @@ class WorkflowOutput(BaseModel):
     iterations_completed: int
     started_at: str
     completed_at: str
+    # Observability / evaluation extras
+    sources: dict[str, str] = Field(default_factory=dict)
+    citation_check: dict[str, Any] | None = None
+    usage: dict[str, Any] = Field(default_factory=dict)
+    context_stats: list[dict[str, Any]] = Field(default_factory=list)
+    tool_trace: list[dict[str, Any]] = Field(default_factory=list)
+    factcheck_stats: dict[str, int] = Field(default_factory=dict)
+    model_routing: dict[str, str] = Field(default_factory=dict)
+    prompt_versions: dict[str, str] = Field(default_factory=dict)
+    findings_used: int = 0

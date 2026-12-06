@@ -1,0 +1,23 @@
+{
+  "context/compressor": "v1",
+  "critic/critic": "v1",
+  "eval/qa_judge": "v1",
+  "factchecker/verifier": "v2",
+  "guardrails/citation_judge": "v1",
+  "qa/answer": "v1",
+  "research/planner": "v2",
+  "research/planner_phd": "v2",
+  "research/synthesizer": "v2",
+  "research/tool_agent": "v1",
+  "writer/body_section": "v1",
+  "writer/body_section_phd": "v1",
+  "writer/conclusion": "v1",
+  "writer/conclusion_phd": "v1",
+  "writer/intro": "v1",
+  "writer/intro_phd": "v1",
+  "writer/outliner": "v1",
+  "writer/outliner_phd": "v1",
+  "writer/phd_annotations": "v1",
+  "writer/synthesis": "v1",
+  "writer/synthesis_phd": "v1"
+}

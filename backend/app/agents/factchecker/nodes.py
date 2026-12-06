@@ -16,13 +16,14 @@ import logging
 from typing import Any
 
 from app.agents.base import ainvoke_with_retry
-from app.agents.factchecker.prompts import VERIFIER_SYSTEM_PROMPT
 from app.agents.factchecker.schemas import (
     FactCheckerAgentState,
     VerifiedFindingList,
 )
 from app.config import get_settings
-from app.llm import get_model_for_agent
+from app.guardrails.sanitize import UNTRUSTED_CONTENT_NOTICE, wrap_untrusted
+from app.llm.registry import get_model_for_role
+from app.prompts import get_prompt
 from app.tools.web_search import web_search
 
 logger = logging.getLogger(__name__)
@@ -119,12 +120,15 @@ async def assess_node(state: FactCheckerAgentState) -> dict[str, Any]:
     context_text = _format_verification_context(verification_context)
 
     try:
-        model = get_model_for_agent("factchecker").with_structured_output(VerifiedFindingList)
+        model = get_model_for_role("factchecker").with_structured_output(VerifiedFindingList)
 
         result: VerifiedFindingList = await ainvoke_with_retry(
             model,
             [
-                {"role": "system", "content": VERIFIER_SYSTEM_PROMPT},
+                {
+                    "role": "system",
+                    "content": f"{get_prompt('factchecker/verifier').text}\n\n{UNTRUSTED_CONTENT_NOTICE}",
+                },
                 {
                     "role": "human",
                     "content": (
@@ -188,5 +192,5 @@ def _format_verification_context(context: list[dict[str, Any]]) -> str:
         claim = r.get("original_claim", "")
         url = r.get("source_url", "")
         text = str(r.get("text", ""))[:300]
-        lines.append(f"[V{i}] Checking claim: \"{claim}\"\n  Source: {url}\n  {text}")
+        lines.append(f"[V{i}] Checking claim: \"{claim}\"\n" + wrap_untrusted(text, url, f"V{i}"))
     return "\n\n".join(lines)

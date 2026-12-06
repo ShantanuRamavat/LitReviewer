@@ -12,9 +12,9 @@ import logging
 from typing import Any
 
 from app.agents.base import ainvoke_with_retry
-from app.agents.critic.prompts import CRITIC_SYSTEM_PROMPT
 from app.agents.critic.schemas import CriticAgentState, CritiqueOutput
-from app.llm import get_model_for_agent
+from app.llm.registry import get_model_for_role
+from app.prompts import get_prompt
 
 logger = logging.getLogger(__name__)
 
@@ -62,20 +62,23 @@ async def critique_node(state: CriticAgentState) -> dict[str, Any]:
         }
 
     findings_text = _format_findings_for_prompt(findings)
+    prior = state.get("prior_summary") or ""
+    prior_block = f"Findings from earlier iterations (compressed summary):\n{prior}\n\n" if prior else ""
 
     try:
-        model = get_model_for_agent("critic").with_structured_output(CritiqueOutput)
+        model = get_model_for_role("critic").with_structured_output(CritiqueOutput)
 
         critique: CritiqueOutput = await ainvoke_with_retry(
             model,
             [
-                {"role": "system", "content": CRITIC_SYSTEM_PROMPT},
+                {"role": "system", "content": get_prompt("critic/critic").text},
                 {
                     "role": "human",
                     "content": (
                         f"Research query: {state['query']}\n"
                         f"Iteration: {iteration}\n\n"
-                        f"Fact-checked findings:\n{findings_text}"
+                        f"{prior_block}"
+                        f"Fact-checked findings (this iteration):\n{findings_text}"
                     ),
                 },
             ],

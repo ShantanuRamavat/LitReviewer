@@ -15,6 +15,7 @@ class CriticAgentState(TypedDict):
     session_id: str
     iteration: int
     verified_findings: list[dict[str, Any]]
+    prior_summary: str  # compressed findings from earlier iterations ("" = none)
     critique: CritiqueOutput | None
     status: Literal["critiquing", "complete", "failed"]
     error: str | None
