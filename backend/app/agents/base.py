@@ -60,7 +60,7 @@ async def ainvoke_with_retry(model: Any, messages: Any, *, max_attempts: int = 6
                 wait_secs = _parse_retry_wait(err)
                 wait_mins = int(wait_secs // 60)
                 raise RuntimeError(
-                    f"Groq free-tier daily token limit reached (100k tokens/day). "
+                    f"Groq daily token limit reached for this model (tokens per day). "
                     f"Resets in ~{wait_mins} minutes. "
                     f"Upgrade at https://console.groq.com/settings/billing or try again tomorrow."
                 ) from exc
