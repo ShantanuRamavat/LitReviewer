@@ -16,6 +16,23 @@ Under the hood:
 
 ---
 
+## Results
+
+Measured with the suites in [Evaluation](#evaluation). Samples are small, so read these as directional.
+
+| What | Before | After | Setup |
+|---|---|---|---|
+| Retrieval, recall@1 | 0.68 (dense only) | **0.90** (hybrid + rerank) | 50 questions, 1,238-chunk corpus with off-topic distractors |
+| Retrieval, MRR@10 | 0.81 | **0.93** | same |
+| Unsupported cited claims | 26.9% (no fact-checker) | **16.9%** (with fact-checker) | 99 claims across 4 reports, judged by a separate model |
+
+- **Retrieval.** recall@5 was 0.96 for every configuration, so it does not separate them: any answer the corpus contains lands in the top 5 whichever retriever is used. The gain is in ranking, as recall@1 shows. Reranking costs about 6.7 s per query on CPU.
+- **Fact-checker.** It adds about $0.14 and 23 s per report. Citations are checked against the source text the system actually retrieved, which is a stricter test than "is this claim true".
+- **Model routing.** On query planning, gpt-oss-20b scored the same as gpt-oss-120b (4.78 / 5) at 25% lower cost and 43% lower latency, so planning runs on the smaller model. Four models across Groq and Gemini were compared.
+- **Cost.** A report written by gpt-oss-120b cost about $0.17, and 85% of that was web search rather than the LLM. Reports written by Gemini 3 Flash cost $0.18–1.54.
+
+---
+
 ## Prerequisites
 
 | Tool | Version | Purpose |
@@ -353,9 +370,7 @@ nexus-research/
 │   ├── docker-compose.dev.yml
 │   └── postgres/init.sql
 ├── docs/
-│   ├── PRD.md
-│   ├── system-design.md
-│   └── folder-structure.md
+│   └── system-design.md
 └── .env.example
 ```
 
